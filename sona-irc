@@ -1,0 +1,968 @@
+#!/usr/bin/env python3
+"""sona-irc: a small console IRC client for Sona Linux.
+
+It prints one plain line per chat event, with no colors and no
+screen tricks, so a screen reader can read everything as it comes.
+Type /help inside the program for how to use it.
+"""
+
+import argparse
+import datetime
+import re
+import socket
+import ssl
+import sys
+import threading
+import time
+from pathlib import Path
+
+VERSION = "0.1"
+SEND_GAP = 0.4  # seconds between sent lines, to avoid flooding off
+CHANNEL_START = "#&+!"
+
+# Places where the HELP.txt help file may live.
+HELP_NAMES = ("HELP.txt",)
+HELP_DIRS = (Path(__file__).resolve().parent,
+             Path("/usr/share/sona-irc"),
+             Path("/usr/local/share/sona-irc"))
+
+
+def parse_irc_line(line):
+    """Split one IRC line into (prefix, command, params)."""
+    prefix = ""
+    rest = line
+    if rest.startswith(":"):
+        prefix, _, rest = rest[1:].partition(" ")
+    if " :" in rest:
+        before, _, trailing = rest.partition(" :")
+        params = before.split() + [trailing]
+    else:
+        params = rest.split()
+    command = params.pop(0) if params else ""
+    return prefix, command.upper(), params
+
+
+def nick_from_prefix(prefix):
+    """Take the nick out of nick!user@host, or the whole server name."""
+    return prefix.split("!", 1)[0]
+
+
+def is_channel_name(name):
+    """True if the name looks like a channel rather than a nick."""
+    return bool(name) and name[0] in CHANNEL_START
+
+
+_FORMAT_RE = re.compile(r"\x02|\x0f|\x16|\x1d|\x1f|\x11"
+                        r"|\x03(?:\d{1,2}(?:,\d{1,2})?)?")
+
+
+def strip_formatting(text):
+    """Take out IRC bold, color and other codes a reader would stumble on."""
+    return _FORMAT_RE.sub("", text).strip()
+
+
+def split_ctcp(text):
+    """Split out a CTCP request. Returns (kind, rest) or None."""
+    if len(text) >= 2 and text.startswith("\x01") and text.endswith("\x01"):
+        inner = text[1:-1]
+        kind, _, rest = inner.partition(" ")
+        return kind.upper(), rest
+    return None
+
+
+class Announcer:
+    """Prints one plain line at a time, and can also keep a log file."""
+
+    def __init__(self, log_path=None):
+        self.lock = threading.Lock()
+        self.log = None
+        if log_path:
+            self.log = open(log_path, "a", encoding="utf-8")
+
+    def say(self, text):
+        stamp = datetime.datetime.now().strftime("%H:%M")
+        with self.lock:
+            print(text, flush=True)
+            if self.log is not None:
+                self.log.write("[%s] %s\n" % (stamp, text))
+                self.log.flush()
+
+    def close(self):
+        if self.log is not None:
+            self.log.close()
+            self.log = None
+
+
+class Client:
+    """One chat session: the connection, the channels, the current place."""
+
+    def __init__(self, nick, realname, out, server_password=None):
+        self.nick = nick
+        self.realname = realname
+        self.out = out
+        self.server_password = server_password
+        self.sock = None
+        self.host = None
+        self.send_lock = threading.Lock()
+        self.last_send = 0.0
+        self.registered = False
+        self.channels = []
+        self.current = None
+        self.pending_joins = []
+        self.names_parts = {}
+        self.running = True
+
+    # -- sending ------------------------------------------------------
+
+    def send_raw(self, text):
+        """Send one line to the server. False when not connected."""
+        sock = self.sock
+        if sock is None:
+            return False
+        with self.send_lock:
+            wait = SEND_GAP - (time.monotonic() - self.last_send)
+            if wait > 0:
+                time.sleep(wait)
+            try:
+                sock.sendall((text + "\r\n").encode("utf-8", "replace"))
+            except OSError:
+                return False
+            self.last_send = time.monotonic()
+        return True
+
+    def send_privmsg(self, target, text):
+        self.send_raw("PRIVMSG %s :%s" % (target, text[:400]))
+
+    def connected(self):
+        return self.sock is not None
+
+    def need_connection(self):
+        if self.connected():
+            return True
+        self.out.say("You are not connected. Type /server HOST first.")
+        return False
+
+    # -- connecting ---------------------------------------------------
+
+    def connect(self, host, port, use_tls):
+        if self.sock is not None:
+            self.disconnect("Changing server")
+        self.registered = False
+        self.channels = []
+        self.current = None
+        self.names_parts = {}
+        self.out.say("Connecting to %s on port %d..." % (host, port))
+        try:
+            raw = socket.create_connection((host, port), timeout=20)
+        except OSError as exc:
+            self.out.say("Could not reach %s: %s." % (host, exc))
+            return
+        if use_tls:
+            try:
+                context = ssl.create_default_context()
+                self.sock = context.wrap_socket(raw, server_hostname=host)
+            except (ssl.SSLError, OSError) as exc:
+                raw.close()
+                self.out.say("Safe connection to %s failed: %s." % (host, exc))
+                return
+        else:
+            self.sock = raw
+        self.host = host
+        # pending_joins is kept: it holds the channel from the command line.
+        if self.server_password:
+            self.send_raw("PASS %s" % self.server_password)
+        self.send_raw("NICK %s" % self.nick)
+        self.send_raw("USER %s 0 * :%s" % (self.nick, self.realname))
+        worker = threading.Thread(target=self._reader, args=(self.sock,),
+                                  daemon=True)
+        worker.start()
+
+    def _reader(self, sock):
+        buf = b""
+        try:
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                buf += data
+                while b"\n" in buf:
+                    raw, _, buf = buf.partition(b"\n")
+                    line = raw.decode("utf-8", "replace").rstrip("\r")
+                    if line:
+                        self.handle_line(line)
+        except OSError:
+            pass
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            if self.sock is sock:
+                self.sock = None
+                self.registered = False
+                self.channels = []
+                self.current = None
+                if self.running:
+                    self.out.say("Connection to %s is gone. "
+                                 "Type /server HOST to connect again, "
+                                 "or /quit to leave." % self.host)
+
+    def disconnect(self, message):
+        sock, self.sock = self.sock, None
+        if sock is not None:
+            try:
+                sock.sendall(("QUIT :" + message + "\r\n").encode("utf-8"))
+            except OSError:
+                pass
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def quit(self, message="Leaving"):
+        self.running = False
+        self.disconnect(message)
+        self.out.close()
+
+    # -- incoming lines -------------------------------------------------
+
+    def handle_line(self, line):
+        prefix, command, params = parse_irc_line(line)
+        sender = nick_from_prefix(prefix)
+        from_server = "!" not in prefix
+        handler = getattr(self, "_on_" + command.lower(), None)
+        if handler is not None:
+            handler(prefix, sender, from_server, params)
+        elif command.isdigit():
+            self._on_numeric(sender, command, params)
+        # Anything else is quietly ignored to keep the screen calm.
+
+    def _is_me(self, name):
+        return name.lower() == self.nick.lower()
+
+    def _on_ping(self, prefix, sender, from_server, params):
+        token = params[-1] if params else ""
+        self.send_raw("PONG :%s" % token)
+
+    def _on_privmsg(self, prefix, sender, from_server, params):
+        if len(params) < 2:
+            return
+        target, text = params[0], strip_formatting(params[1])
+        ctcp = split_ctcp(text)
+        if ctcp is not None:
+            self._on_ctcp(sender, target, ctcp)
+            return
+        if self._is_me(target):
+            self.current = sender
+            self.out.say("Private message from %s: %s" % (sender, text))
+        elif is_channel_name(target):
+            self.out.say("%s in %s: %s" % (sender, target, text))
+        else:
+            self.out.say("%s to %s: %s" % (sender, target, text))
+
+    def _on_notice(self, prefix, sender, from_server, params):
+        if len(params) < 2:
+            return
+        text = strip_formatting(params[1])
+        ctcp = split_ctcp(text)
+        if ctcp is not None:
+            kind, rest = ctcp
+            if rest:
+                self.out.say("Answer from %s: %s %s"
+                             % (sender, kind, rest))
+            else:
+                self.out.say("Answer from %s: %s" % (sender, kind))
+            return
+        if from_server:
+            self.out.say("Server notice: %s" % text)
+        else:
+            self.out.say("Notice from %s: %s" % (sender, text))
+
+    def _on_ctcp(self, sender, target, ctcp):
+        kind, rest = ctcp
+        if kind == "ACTION":
+            if is_channel_name(target):
+                self.out.say("%s %s in %s." % (sender, rest, target))
+            else:
+                self.out.say("%s privately: %s (an action)" % (sender, rest))
+        elif kind == "DCC":
+            self.out.say("%s tried to send you a file. "
+                         "sona-irc cannot take files." % sender)
+        elif kind == "VERSION":
+            self.send_raw("NOTICE %s :\x01VERSION sona-irc %s\x01"
+                          % (sender, VERSION))
+        elif kind == "PING":
+            self.send_raw("NOTICE %s :\x01PING %s\x01" % (sender, rest))
+        elif kind == "TIME":
+            now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+            self.send_raw("NOTICE %s :\x01TIME %s\x01" % (sender, now))
+
+    def _on_join(self, prefix, sender, from_server, params):
+        if not params:
+            return
+        channel = params[0]
+        if self._is_me(sender):
+            if channel not in self.channels:
+                self.channels.append(channel)
+            self.current = channel
+            self.out.say("You joined %s." % channel)
+        else:
+            self.out.say("%s joined %s." % (sender, channel))
+
+    def _leave_channel(self, channel):
+        if channel in self.channels:
+            self.channels.remove(channel)
+        if self.current == channel:
+            self.current = self.channels[-1] if self.channels else None
+
+    def _on_part(self, prefix, sender, from_server, params):
+        if not params:
+            return
+        channel = params[0]
+        reason = params[1] if len(params) > 1 else ""
+        if self._is_me(sender):
+            self._leave_channel(channel)
+            self.out.say("You left %s." % channel)
+        elif reason:
+            self.out.say("%s left %s: %s" % (sender, channel, reason))
+        else:
+            self.out.say("%s left %s." % (sender, channel))
+
+    def _on_quit(self, prefix, sender, from_server, params):
+        reason = params[0] if params else ""
+        if reason:
+            self.out.say("%s quit: %s" % (sender, reason))
+        else:
+            self.out.say("%s quit." % sender)
+
+    def _on_nick(self, prefix, sender, from_server, params):
+        if not params:
+            return
+        new = params[0]
+        if self.current is not None and self.current.lower() == sender.lower():
+            self.current = new
+        if self._is_me(sender):
+            self.nick = new
+            self.out.say("You are now called %s." % new)
+        else:
+            self.out.say("%s is now called %s." % (sender, new))
+
+    def _on_kick(self, prefix, sender, from_server, params):
+        if len(params) < 2:
+            return
+        channel, target = params[0], params[1]
+        reason = params[2] if len(params) > 2 else ""
+        if self._is_me(target):
+            self._leave_channel(channel)
+            if reason:
+                self.out.say("You were kicked from %s by %s: %s"
+                             % (channel, sender, reason))
+            else:
+                self.out.say("You were kicked from %s by %s."
+                             % (channel, sender))
+        elif reason:
+            self.out.say("%s kicked %s from %s: %s"
+                         % (sender, target, channel, reason))
+        else:
+            self.out.say("%s kicked %s from %s."
+                         % (sender, target, channel))
+
+    def _on_mode(self, prefix, sender, from_server, params):
+        if not params:
+            return
+        target = params[0]
+        modes = " ".join(params[1:])
+        if is_channel_name(target):
+            self.out.say("%s set mode %s in %s." % (sender, modes, target))
+        elif self._is_me(target):
+            self.out.say("Your mode is now %s." % modes)
+
+    def _on_topic(self, prefix, sender, from_server, params):
+        if len(params) < 2:
+            return
+        self.out.say("%s set the topic of %s to: %s"
+                     % (sender, params[0], strip_formatting(params[1])))
+
+    def _on_invite(self, prefix, sender, from_server, params):
+        if len(params) < 2:
+            return
+        channel = params[1]
+        self.out.say("%s invited you to %s. Type /join %s to go there."
+                     % (sender, channel, channel))
+
+    def _on_error(self, prefix, sender, from_server, params):
+        text = params[-1] if params else "unknown error"
+        self.out.say("Connection error: %s" % text)
+
+    def _on_numeric(self, sender, command, params):
+        if command == "001":
+            self.registered = True
+            if params:
+                self.nick = params[0]
+            self.out.say("Connected. You are %s." % self.nick)
+            for channel in self.pending_joins:
+                self.send_raw("JOIN %s" % channel)
+            self.pending_joins = []
+        elif command == "332":
+            if len(params) >= 3:
+                self.out.say("Topic of %s is: %s"
+                             % (params[1], strip_formatting(params[2])))
+        elif command == "331":
+            if len(params) >= 2:
+                self.out.say("No topic is set for %s." % params[1])
+        elif command == "333":
+            if len(params) >= 4:
+                try:
+                    when = datetime.datetime.fromtimestamp(int(params[3]))
+                    stamp = when.strftime("%Y-%m-%d %H:%M")
+                except (ValueError, OverflowError, OSError):
+                    stamp = params[3]
+                setter = nick_from_prefix(params[2])
+                self.out.say("Set by %s on %s." % (setter, stamp))
+        elif command == "353":
+            if len(params) >= 4:
+                key = params[2].lower()
+                names = params[3].split()
+                self.names_parts.setdefault(key, []).extend(names)
+        elif command == "366":
+            if len(params) >= 2:
+                channel = params[1]
+                names = self.names_parts.pop(channel.lower(), [])
+                if names:
+                    self.out.say("People in %s: %s."
+                                 % (channel, ", ".join(names)))
+                else:
+                    self.out.say("Nobody is in %s." % channel)
+        elif command == "433":
+            self._on_nick_taken(params)
+        elif command in ("372", "375", "376"):
+            if params:
+                self.out.say("Server: %s" % params[-1])
+        else:
+            text = " ".join(params[1:]) if len(params) > 1 else ""
+            if not text and params:
+                text = params[-1]
+            if command.isdigit() and int(command) >= 400:
+                hint = _ERROR_HINTS.get(command, "")
+                message = "Server problem (%s): %s" % (command, text)
+                if hint:
+                    message += " " + hint
+                self.out.say(message)
+            else:
+                self.out.say("Server: %s" % text)
+
+    def _on_nick_taken(self, params):
+        text = params[-1] if params else "Nickname is already in use"
+        if self.registered or not self.connected():
+            self.out.say("Server problem (433): %s "
+                         "Type /nick NEWNAME to try another." % text)
+            return
+        self.nick = self.nick + "_"
+        self.out.say("That name is taken, trying %s." % self.nick)
+        self.send_raw("NICK %s" % self.nick)
+
+
+_ERROR_HINTS = {
+    "471": "The channel is full.",
+    "473": "You need an invite.",
+    "474": "You are banned there.",
+    "475": "It needs a key: /join #room KEY.",
+    "477": "You need a registered name there.",
+}
+
+
+def find_help_file():
+    """Find the HELP.txt help file next to the program or installed."""
+    for folder in HELP_DIRS:
+        for name in HELP_NAMES:
+            path = folder / name
+            if path.is_file():
+                return path
+    return None
+
+
+def read_help_file():
+    """Read the help file. Returns its lines, or a short fallback."""
+    path = find_help_file()
+    if path is None:
+        return ["Help file is missing. Commands: /server /join /part "
+                "/use /msg /me /nick /names /topic /whois /channels /quit."]
+    return path.read_text(encoding="utf-8").splitlines()
+
+
+def handle_user_line(client, line):
+    """Handle one line the user typed. False means the program should end."""
+    out = client.out
+    if not line:
+        return True
+    if line.startswith("//"):
+        return say_current(client, line[1:])
+    if line.startswith("/") and len(line) > 1:
+        words = line[1:].split(" ", 1)
+        command = words[0].lower()
+        arg = words[1] if len(words) > 1 else ""
+        runner = _USER_COMMANDS.get(command)
+        if runner is None:
+            out.say("Unknown command: /%s. Type /help for the list."
+                    % words[0])
+            return True
+        return runner(client, arg)
+    return say_current(client, line)
+
+
+def say_current(client, text):
+    """Say a plain line in the current place."""
+    if client.current is None:
+        client.out.say("You are not talking anywhere yet. "
+                       "Type /join #room to join a channel.")
+        return True
+    if not client.need_connection():
+        return True
+    client.send_privmsg(client.current, text)
+    if is_channel_name(client.current):
+        client.out.say("You in %s: %s" % (client.current, text))
+    else:
+        client.out.say("To %s: %s" % (client.current, text))
+    return True
+
+
+def cmd_help(client, arg):
+    for text in read_help_file():
+        client.out.say(text)
+    return True
+
+
+def cmd_server(client, arg):
+    words = arg.split()
+    if not words:
+        client.out.say("Give a server: /server HOST [PORT] [tls or notls].")
+        return True
+    host = words[0]
+    port = None
+    use_tls = True
+    for word in words[1:]:
+        low = word.lower()
+        if low == "tls":
+            use_tls = True
+        elif low == "notls":
+            use_tls = False
+        elif word.isdigit():
+            port = int(word)
+    if port is None:
+        port = 6697 if use_tls else 6667
+    client.connect(host, port, use_tls)
+    return True
+
+
+def _fix_channel(name):
+    if is_channel_name(name):
+        return name
+    return "#" + name
+
+
+def cmd_join(client, arg):
+    words = arg.split(None, 1)
+    if not words:
+        client.out.say("Give a channel: /join #room.")
+        return True
+    if not client.need_connection():
+        return True
+    channel = _fix_channel(words[0])
+    if len(words) > 1:
+        client.send_raw("JOIN %s :%s" % (channel, words[1]))
+    else:
+        client.send_raw("JOIN %s" % channel)
+    return True
+
+
+def cmd_part(client, arg):
+    words = arg.split(None, 1)
+    channel = words[0] if words else client.current
+    if channel is None or not is_channel_name(channel):
+        client.out.say("Give a channel: /part #room.")
+        return True
+    if not client.need_connection():
+        return True
+    if len(words) > 1:
+        client.send_raw("PART %s :%s" % (channel, words[1]))
+    else:
+        client.send_raw("PART %s" % channel)
+    return True
+
+
+def cmd_use(client, arg):
+    target = arg.strip()
+    if not target:
+        if client.current is None:
+            client.out.say("You are talking nowhere.")
+        elif is_channel_name(client.current):
+            client.out.say("Now talking in %s." % client.current)
+        else:
+            client.out.say("Now talking to %s." % client.current)
+        return True
+    if is_channel_name(target) and target not in client.channels:
+        client.out.say("You have not joined %s. Type /join %s first."
+                       % (target, target))
+        return True
+    client.current = target
+    if is_channel_name(target):
+        client.out.say("Now talking in %s." % target)
+    else:
+        client.out.say("Now talking to %s." % target)
+    return True
+
+
+def cmd_msg(client, arg):
+    words = arg.split(None, 1)
+    if len(words) < 2:
+        client.out.say("Give a name and words: /msg NAME hello.")
+        return True
+    if not client.need_connection():
+        return True
+    target, text = words
+    client.send_privmsg(target, text)
+    client.current = target
+    client.out.say("To %s: %s" % (target, text))
+    return True
+
+
+def cmd_me(client, arg):
+    text = arg.strip()
+    if not text:
+        client.out.say("Give words: /me waves.")
+        return True
+    if client.current is None:
+        client.out.say("You are not talking anywhere yet. "
+                       "Type /join #room to join a channel.")
+        return True
+    if not client.need_connection():
+        return True
+    client.send_raw("PRIVMSG %s :\x01ACTION %s\x01"
+                    % (client.current, text[:400]))
+    if is_channel_name(client.current):
+        client.out.say("You %s in %s." % (text, client.current))
+    else:
+        client.out.say("To %s: %s (an action)" % (client.current, text))
+    return True
+
+
+def cmd_nick(client, arg):
+    new = arg.strip()
+    if not new:
+        client.out.say("Give a name: /nick NEWNAME.")
+        return True
+    if not client.need_connection():
+        return True
+    client.send_raw("NICK %s" % new)
+    return True
+
+
+def cmd_names(client, arg):
+    channel = arg.strip() or client.current
+    if channel is None or not is_channel_name(channel):
+        client.out.say("Give a channel: /names #room.")
+        return True
+    if not client.need_connection():
+        return True
+    client.send_raw("NAMES %s" % channel)
+    return True
+
+
+def cmd_topic(client, arg):
+    words = arg.split(None, 1)
+    if not words and (client.current is None
+                      or not is_channel_name(client.current)):
+        client.out.say("Give a channel: /topic #room.")
+        return True
+    if not client.need_connection():
+        return True
+    if not words:
+        client.send_raw("TOPIC %s" % client.current)
+    elif len(words) == 1 and is_channel_name(words[0]):
+        client.send_raw("TOPIC %s" % words[0])
+    elif len(words) == 1:
+        if client.current is None or not is_channel_name(client.current):
+            client.out.say("Give a channel: /topic #room.")
+            return True
+        client.send_raw("TOPIC %s :%s" % (client.current, words[0]))
+    else:
+        channel = words[0]
+        if not is_channel_name(channel):
+            channel = client.current
+            text = arg.strip()
+        else:
+            text = words[1]
+        if channel is None or not is_channel_name(channel):
+            client.out.say("Give a channel: /topic #room.")
+            return True
+        client.send_raw("TOPIC %s :%s" % (channel, text))
+    return True
+
+
+def cmd_whois(client, arg):
+    name = arg.strip()
+    if not name:
+        client.out.say("Give a name: /whois NAME.")
+        return True
+    if not client.need_connection():
+        return True
+    client.send_raw("WHOIS %s" % name)
+    return True
+
+
+def cmd_channels(client, arg):
+    if client.channels:
+        client.out.say("Channels: %s." % ", ".join(client.channels))
+    else:
+        client.out.say("You are in no channel.")
+    if client.current is None:
+        client.out.say("Current: nowhere.")
+    else:
+        client.out.say("Current: %s." % client.current)
+    return True
+
+
+def cmd_quit(client, arg):
+    client.quit(arg.strip() or "Leaving")
+    return False
+
+
+_USER_COMMANDS = {
+    "help": cmd_help,
+    "server": cmd_server,
+    "join": cmd_join,
+    "part": cmd_part,
+    "use": cmd_use,
+    "msg": cmd_msg,
+    "me": cmd_me,
+    "nick": cmd_nick,
+    "names": cmd_names,
+    "topic": cmd_topic,
+    "whois": cmd_whois,
+    "channels": cmd_channels,
+    "quit": cmd_quit,
+}
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="sona-irc", add_help=False,
+        description="A small console IRC client for Sona Linux.")
+    parser.add_argument("nick", nargs="?",
+                        help="Your chat name.")
+    parser.add_argument("server", nargs="?",
+                        help="Server to connect to.")
+    parser.add_argument("channel", nargs="?",
+                        help="Channel to join, such as #sona.")
+    parser.add_argument("--port", type=int, default=None,
+                        help="Port. Default 6697 with TLS, else 6667.")
+    parser.add_argument("--no-tls", dest="tls", action="store_false",
+                        default=True, help="Plain connection, no TLS.")
+    parser.add_argument("--realname", default="Sona user",
+                        help="Name shown for /whois.")
+    parser.add_argument("--server-password", default=None,
+                        help="Server password, sent with PASS.")
+    parser.add_argument("--log", default=None,
+                        help="Also write every line to FILE with times.")
+    parser.add_argument("-h", "--help", dest="help", action="store_true",
+                        help="Show the help file and stop.")
+    parser.add_argument("--self-test", action="store_true",
+                        help="Run built-in checks without connecting.")
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    if args.help:
+        for text in read_help_file():
+            print(text)
+        return 0
+    if args.self_test:
+        return 0 if run_self_test() else 1
+    if not args.nick:
+        print("Type: sona-irc NICK [SERVER] [#room]")
+        print("Example: sona-irc Anna chat.example.com \"#sona\"")
+        print("Type sona-irc --help for the full help.")
+        return 2
+    out = Announcer(args.log)
+    client = Client(args.nick, args.realname, out,
+                    server_password=args.server_password)
+    if args.channel:
+        client.pending_joins.append(_fix_channel(args.channel))
+    if args.server:
+        port = args.port if args.port else (6697 if args.tls else 6667)
+        client.connect(args.server, port, args.tls)
+    else:
+        out.say("Welcome to sona-irc. Type /server HOST to connect, "
+                "or /help for help.")
+    try:
+        while client.running:
+            try:
+                line = input()
+            except EOFError:
+                break
+            if not handle_user_line(client, line.rstrip("\n")):
+                break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        client.quit("Leaving")
+    return 0
+
+
+class _FakeOut:
+    def __init__(self):
+        self.lines = []
+
+    def say(self, text):
+        self.lines.append(text)
+
+    def close(self):
+        pass
+
+
+def run_self_test():
+    """Check parsing and messages without any network. True when all pass."""
+    failures = []
+    count = [0]
+
+    def check(name, got, want):
+        count[0] += 1
+        if got != want:
+            failures.append("%s: got %r, want %r" % (name, got, want))
+
+    def check_start(name, got, start):
+        count[0] += 1
+        if not got.startswith(start):
+            failures.append("%s: got %r, want start %r" % (name, got, start))
+
+    check("parse privmsg",
+          parse_irc_line(":anna!u@h PRIVMSG #sona :hello there"),
+          ("anna!u@h", "PRIVMSG", ["#sona", "hello there"]))
+    check("parse ping", parse_irc_line("PING :abc123"),
+          ("", "PING", ["abc123"]))
+    check("parse join", parse_irc_line(":ben!u@h JOIN #sona"),
+          ("ben!u@h", "JOIN", ["#sona"]))
+    check("nick from host", nick_from_prefix("anna!u@h"), "anna")
+    check("nick plain server", nick_from_prefix("chat.example.com"),
+          "chat.example.com")
+    check("strip codes", strip_formatting("\x02bold\x034,12 x"), "bold x")
+    check("strip plain", strip_formatting("  hi  "), "hi")
+    check("ctcp action", split_ctcp("\x01ACTION waves\x01"),
+          ("ACTION", "waves"))
+    check("ctcp none", split_ctcp("hello"), None)
+
+    out = _FakeOut()
+    client = Client("Test", "Tester", out)
+
+    def feed(line):
+        before = len(out.lines)
+        client.handle_line(line)
+        return out.lines[before:]
+
+    check("channel message",
+          feed(":anna!u@h PRIVMSG #sona :hello there"),
+          ["anna in #sona: hello there"])
+    check("private message",
+          feed(":ben!u@h PRIVMSG Test :hi you"),
+          ["Private message from ben: hi you"])
+    check("pm sets current", client.current, "ben")
+    check("action in channel",
+          feed(":anna!u@h PRIVMSG #sona :\x01ACTION waves\x01"),
+          ["anna waves in #sona."])
+    check("someone joins",
+          feed(":ben!u@h JOIN :#sona"), ["ben joined #sona."])
+    check("own join",
+          feed(":Test!u@h JOIN #sona"), ["You joined #sona."])
+    check("join sets current", client.current, "#sona")
+    check("someone parts",
+          feed(":ben!u@h PART #sona :bye"), ["ben left #sona: bye"])
+    check("someone quits",
+          feed(":ben!u@h QUIT :gone"), ["ben quit: gone"])
+    check("someone renames",
+          feed(":ben!u@h NICK :robert"), ["ben is now called robert."])
+    check("kick",
+          feed(":anna!u@h KICK #sona ben :spam"),
+          ["anna kicked ben from #sona: spam"])
+    check("mode",
+          feed(":anna!u@h MODE #sona +o ben"),
+          ["anna set mode +o ben in #sona."])
+    check("topic change",
+          feed(":anna!u@h TOPIC #sona :new day"),
+          ["anna set the topic of #sona to: new day"])
+    check("topic reply",
+          feed(":srv 332 Test #sona :the topic"),
+          ["Topic of #sona is: the topic"])
+    check_start("topic setter",
+                feed(":srv 333 Test #sona anna!u@h 1700000000")[0],
+                "Set by anna on ")
+    check("names start", feed(":srv 353 Test = #sona :anna ben"), [])
+    check("names end",
+          feed(":srv 366 Test #sona :End of names."),
+          ["People in #sona: anna, ben."])
+    check("welcome",
+          feed(":srv 001 Test :Welcome"), ["Connected. You are Test."])
+    check_start("nick taken offline",
+                feed(":srv 433 * Test :Nickname is already in use")[0],
+                "Server problem (433): Nickname is already in use")
+    check("server notice",
+          feed(":srv NOTICE * :hello"), ["Server notice: hello"])
+    check("user notice",
+          feed(":anna!u@h NOTICE Test :hi"), ["Notice from anna: hi"])
+    check("invite",
+          feed(":anna!u@h INVITE Test :#sona"),
+          ["anna invited you to #sona. Type /join #sona to go there."])
+    check("ping quiet", feed("PING :abc123"), [])
+    check("unknown numeric",
+          feed(":srv 250 Test :mystery"), ["Server: mystery"])
+    check("codes stripped in chat",
+          feed(":a!u@h PRIVMSG #sona :\x02bold\x034 x"),
+          ["a in #sona: bold x"])
+    check("file refused",
+          feed(":a!u@h PRIVMSG Test :\x01DCC SEND f 1 2 3\x01"),
+          ["a tried to send you a file. sona-irc cannot take files."])
+    check("version quiet",
+          feed(":a!u@h PRIVMSG Test :\x01VERSION\x01"), [])
+
+    out2 = _FakeOut()
+    quiet = Client("Test", "Tester", out2)
+    handle_user_line(quiet, "hello")
+    check("bare line nowhere",
+          out2.lines,
+          ["You are not talking anywhere yet. "
+           "Type /join #room to join a channel."])
+    handle_user_line(quiet, "/bogus")
+    check("unknown command",
+          out2.lines[-1],
+          "Unknown command: /bogus. Type /help for the list.")
+    handle_user_line(quiet, "/channels")
+    check("channels empty",
+          out2.lines[-2:],
+          ["You are in no channel.", "Current: nowhere."])
+
+    help_lines = read_help_file()
+    count[0] += 1
+    if not help_lines or "sona-irc" not in help_lines[0]:
+        failures.append("help file: first line is %r"
+                        % (help_lines[:1],))
+
+    if failures:
+        for failure in failures:
+            print("FAIL: %s" % failure)
+        print("%d of %d self tests passed."
+              % (count[0] - len(failures), count[0]))
+        return False
+    print("All %d self tests passed." % count[0])
+    return True
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
+
+

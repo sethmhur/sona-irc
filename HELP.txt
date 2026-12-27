@@ -1,0 +1,74 @@
+sona-irc help
+
+sona-irc is a small chat client for Sona Linux.
+It talks to IRC servers, where people chat in channels.
+Everything is plain text, so your screen reader can read it.
+
+Starting
+
+Type this, with your own name, server and channel:
+  sona-irc YOURNAME chat.example.com "#room"
+The quotes around the channel keep the # safe.
+If you leave out the server, sona-irc starts empty.
+Then type /server to connect.
+
+Talking
+
+Type a line and press Enter to say it in the current place.
+The current place is the channel you joined last.
+Incoming chat looks like this:
+  Anna in #room: hello there
+  Ben joined #room.
+  Anna is now called Alice.
+
+Commands
+
+All commands start with a slash.
+/help
+  Show this help.
+/server HOST [PORT] [tls or notls]
+  Connect to a server. Uses safe TLS on port 6697 unless you say notls.
+  Example: /server chat.example.com
+/join #room
+  Join a channel. You may leave out the #.
+  Example: /join sona
+/part [#room]
+  Leave a channel. Without a name it leaves the current one.
+/use NAME
+  Talk in another place without leaving anywhere.
+  NAME can be a channel you joined or a person.
+  Example: /use #sona
+/msg NAME words...
+  Send a private message. Example: /msg Anna hello
+/me does something
+  Act it out. Example: /me waves
+/nick NEWNAME
+  Change your name. Example: /nick Alice2
+/names [#room]
+  List who is in a channel.
+/topic [#room] [new topic]
+  Show or set the topic of a channel.
+/whois NAME
+  Ask the server about someone.
+/channels
+  List the channels you are in and the current place.
+/quit
+  Leave chat and close sona-irc.
+
+Tips
+
+Two slashes start a normal line with one slash: //help says /help.
+Messages arrive while you type. What you typed stays there.
+To keep a copy of your chat, start with --log FILE.
+  Example: sona-irc Anna chat.example.com "#sona" --log sona-chat.txt
+
+The window
+
+sona-irc-gui opens a window instead of the console.
+Chat shows in the chat box, and new chat is spoken aloud.
+Type in the message box and press Enter to send.
+Slash commands work there too.
+Buttons: Connect, Join channel, People, Help, Send.
+Control+Q leaves.
+Tick "Speak new chat" off to read quietly instead.
+When do-not-disturb is on, nothing is said and no sound plays.
