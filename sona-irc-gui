@@ -10,6 +10,7 @@ buttons, so nothing fights the screen reader.
 
 import collections
 import datetime
+import importlib.machinery
 import importlib.util
 import json
 import os
@@ -39,8 +40,12 @@ def load_core():
                   Path("/usr/local/share/sona-irc/sona-irc")]
     for path in candidates:
         if path.is_file():
+            # The file has no .py ending, so name the loader outright.
+            loader = importlib.machinery.SourceFileLoader("sona_irc_core",
+                                                           str(path))
             spec = importlib.util.spec_from_file_location("sona_irc_core",
-                                                          path)
+                                                          path,
+                                                          loader=loader)
             core = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(core)
             return core
