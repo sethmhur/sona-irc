@@ -15,6 +15,7 @@ Fenrir and other screen readers can read it all.
 - `README.txt` — the plain-text read me.
 - `README.md` — this file.
 - `LICENSE` — the license text.
+- `package.nix` — how Sona Linux builds this program.
 
 ## Running it
 

@@ -15,6 +15,12 @@ HELP.txt
   The help file. Both programs show it for /help and --help.
 README.txt
   This file.
+README.md
+  The same read me for the GitHub front page.
+LICENSE
+  The license text.
+package.nix
+  How Sona Linux builds this program.
 
 Running it
 
