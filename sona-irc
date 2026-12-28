@@ -562,6 +562,12 @@ class Client:
         except OSError as exc:
             self.out.say("Could not reach %s: %s." % (host, exc))
             return False
+        # The 20 seconds were only for connecting. The open line waits
+        # without a limit: a quiet server is not a dropped one. Left in
+        # place, every 20 quiet seconds looked like a drop, and the
+        # client reconnected in a loop. The keepalive drops a truly
+        # dead line instead.
+        raw.settimeout(None)
         if not self._still_wanted(generation):
             raw.close()
             return False
@@ -1269,7 +1275,8 @@ class _FakeSock:
 
 
 def run_self_test():
-    """Check parsing and messages without any network. True when all pass."""
+    """Check parsing, messages and connecting, on this computer only.
+    True when all pass."""
     failures = []
     count = [0]
 
@@ -1575,6 +1582,41 @@ def run_self_test():
     quiet2.handle_line(":srv PONG srv :abc123")
     quiet2.handle_line("PONG :abc123")
     check("pong stays quiet", len(quiet2.out.lines), seen)
+
+    # A quiet server is not a dropped one: the connect timeout is
+    # cleared once the line is open, so the reader waits without
+    # a limit instead of dropping every 20 quiet seconds.
+    loopback = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    loopback.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    loopback.bind(("127.0.0.1", 0))
+    loopback.listen(1)
+    loopback_port = loopback.getsockname()[1]
+    accepted = []
+
+    def _serve_one():
+        try:
+            conn, _ = loopback.accept()
+            accepted.append(conn)
+            conn.sendall(b":test 001 Test :Welcome\r\n")
+        except OSError:
+            pass
+
+    threading.Thread(target=_serve_one, daemon=True).start()
+    live = Client("Test", "Tester", _FakeOut())
+    check("loopback connects",
+          live.connect("127.0.0.1", loopback_port, False), True)
+    check("open line has no timeout",
+          live.sock.gettimeout() if live.sock is not None else "no line",
+          None)
+    time.sleep(0.5)
+    check("quiet line stays up", live.connected(), True)
+    live.disconnect("Bye")
+    for conn in accepted:
+        try:
+            conn.close()
+        except OSError:
+            pass
+    loopback.close()
 
     if failures:
         for failure in failures:
