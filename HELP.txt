@@ -17,8 +17,8 @@ Talking
 Type a line and press Enter to say it in the current place.
 The current place is the channel you joined last.
 Incoming chat looks like this:
-  Anna in #room: hello there
-  Ben joined #room.
+  Anna: hello there
+  Ben joined.
   Anna is now called Alice.
 
 Commands

@@ -52,6 +52,11 @@ LOG_DIR = os.path.join(HOME, "sona-irc-logs")
 
 DEFAULT_PORT = 6697
 SEND_GAP = 0.4  # seconds between sent lines, to avoid flooding off
+RECONNECT_DELAYS = (3, 10, 30, 60, 120)  # seconds between tries; last repeats
+RECONNECT_SLICE = 0.5  # retry waits wake this often, so Disconnect stops them
+PING_INTERVAL = 60.0   # ping a server this quiet, to check it is alive
+PONG_TIMEOUT = 180.0   # drop the line when nothing comes back for this long
+KEEPALIVE_SLICE = 5.0  # how often the keepalive looks at the line
 CHANNEL_START = "#&+!"
 NICK_PREFIX = "@%+&~"
 
@@ -76,6 +81,7 @@ Anywhere in the window:
 
 In the Servers list:
   Enter: connect to this server, or disconnect if you are on it.
+  If the line drops, sona-irc tries again on its own. Disconnect stops it.
   Insert or Control+N: add a server. F2: change it. Delete: remove it.
 
 In the Channels and people list:
@@ -424,6 +430,13 @@ class Client:
         self.topics = {}
         self.running = True
         self.on_change = None
+        self.on_disconnect = None
+        self.port = None
+        self.use_tls = True
+        self.want_connected = False
+        self.auto_retry = False
+        self.connect_generation = 0
+        self.last_recv = time.monotonic()
 
     @staticmethod
     def bare_nick(token):
@@ -498,6 +511,10 @@ class Client:
     def connected(self):
         return self.sock is not None
 
+    def reconnecting(self):
+        """True while trying to connect, with no live line yet."""
+        return self.want_connected and self.sock is None
+
     def need_connection(self):
         if self.connected():
             return True
@@ -508,41 +525,80 @@ class Client:
     # -- connecting ---------------------------------------------------
 
     def connect(self, host, port, use_tls):
+        """Connect, remembering where, for trying again. True when linked."""
         if self.sock is not None:
             self.disconnect("Changing server")
+        self.connect_generation += 1
+        generation = self.connect_generation
+        self.want_connected = True
+        self.host = host
+        self.port = port
+        self.use_tls = use_tls
+        ok = self._connect_once(host, port, use_tls, generation)
+        if not ok and self.connect_generation == generation:
+            if self.auto_retry and self.running and self.want_connected:
+                self._start_reconnect_loop(generation)
+            else:
+                self.want_connected = False
+        return ok
+
+    def _still_wanted(self, generation):
+        """True when this try is still the one the user wants."""
+        return (self.running and self.want_connected
+                and self.connect_generation == generation)
+
+    def _connect_once(self, host, port, use_tls, generation):
+        """One try at the server. True when the line is open."""
         self.registered = False
         self.channels = []
         self.current = None
         self.names_parts = {}
         self.roster = {}
         self.topics = {}
+        self.last_recv = time.monotonic()
         self.out.say("Connecting to %s on port %d..." % (host, port))
         try:
             raw = socket.create_connection((host, port), timeout=20)
         except OSError as exc:
             self.out.say("Could not reach %s: %s." % (host, exc))
-            return
+            return False
+        if not self._still_wanted(generation):
+            raw.close()
+            return False
         if use_tls:
             try:
                 context = ssl.create_default_context()
-                self.sock = context.wrap_socket(raw, server_hostname=host)
+                sock = context.wrap_socket(raw, server_hostname=host)
             except (ssl.SSLError, OSError) as exc:
                 raw.close()
                 self.out.say("Safe connection to %s failed: %s." % (host, exc))
-                return
+                return False
         else:
-            self.sock = raw
-        self.host = host
+            sock = raw
+        self.sock = sock
+        if not self._still_wanted(generation):
+            # Disconnect or a newer try came first; close what we opened.
+            if self.sock is sock:
+                self.sock = None
+            try:
+                sock.close()
+            except OSError:
+                pass
+            return False
         # pending_joins is kept: it holds the channels to join.
         if self.server_password:
             self.send_raw("PASS %s" % self.server_password)
         self.send_raw("NICK %s" % self.nick)
         self.send_raw("USER %s 0 * :%s" % (self.nick, self.realname))
-        worker = threading.Thread(target=self._reader, args=(self.sock,),
-                                  daemon=True)
+        worker = threading.Thread(target=self._reader,
+                                  args=(sock, generation), daemon=True)
         worker.start()
+        helper = threading.Thread(target=self._keepalive,
+                                  args=(sock, generation), daemon=True)
+        helper.start()
+        return True
 
-    def _reader(self, sock):
+    def _reader(self, sock, generation):
         buf = b""
         try:
             while True:
@@ -558,25 +614,97 @@ class Client:
         except OSError:
             pass
         finally:
+            if self._on_drop(sock, generation):
+                self._start_reconnect_loop(generation)
+
+    def _on_drop(self, sock, generation):
+        """The reader ended. Clear up; True when we should try again."""
+        try:
+            sock.close()
+        except OSError:
+            pass
+        if self.sock is not sock:
+            return False     # a newer line, or Disconnect, owns it now
+        dropped = list(self.channels)
+        self.sock = None
+        self.registered = False
+        self.channels = []
+        self.current = None
+        self.roster = {}
+        self.topics = {}
+        if not self._still_wanted(generation):
+            return False
+        for channel in dropped:
+            if channel not in self.pending_joins:
+                self.pending_joins.append(channel)
+        self.auto_retry = True
+        self.out.say("Connection to %s is gone. Trying again... "
+                     "Disconnect stops trying." % self.host)
+        self._notify_disconnect()
+        return True
+
+    def _notify_disconnect(self):
+        """The line dropped; the window redraws its lists."""
+        self._changed()
+        if self.on_disconnect is not None:
             try:
-                sock.close()
-            except OSError:
+                self.on_disconnect()
+            except Exception:
                 pass
-            if self.sock is sock:
-                self.sock = None
-                self.registered = False
-                self.channels = []
-                self.current = None
-                self.roster = {}
-                self.topics = {}
-                if self.running:
-                    self.out.say("Connection to %s is gone. "
-                                 "Choose a server and press Enter to connect "
-                                 "again, or press Control+Q to leave."
-                                 % self.host)
-                    self._changed()
+
+    def _start_reconnect_loop(self, generation):
+        worker = threading.Thread(target=self._reconnect_loop,
+                                  args=(generation,), daemon=True)
+        worker.start()
+
+    def _reconnect_loop(self, generation):
+        """Try the saved server again until it answers or Disconnect."""
+        tries = 0
+        while not self.connected() and self._still_wanted(generation):
+            delay = RECONNECT_DELAYS[min(tries, len(RECONNECT_DELAYS) - 1)]
+            tries += 1
+            waited = 0.0
+            while waited < delay and self._still_wanted(generation) \
+                    and not self.connected():
+                time.sleep(min(RECONNECT_SLICE, delay - waited))
+                waited += RECONNECT_SLICE
+            if self.connected() or not self._still_wanted(generation):
+                return
+            self._connect_once(self.host, self.port, self.use_tls, generation)
+
+    def _keepalive(self, sock, generation):
+        """Ping a quiet server, and drop a dead line so we try again.
+
+        Runs until the connection ends or is replaced. Says nothing;
+        the reader's drop handling speaks when the line is gone.
+        """
+        last_ping = 0.0
+        while True:
+            time.sleep(KEEPALIVE_SLICE)
+            if not self._still_wanted(generation) or self.sock is not sock:
+                return
+            if not self.registered:
+                continue
+            quiet_for = time.monotonic() - self.last_recv
+            if quiet_for >= PONG_TIMEOUT:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                return
+            if quiet_for >= PING_INTERVAL \
+                    and time.monotonic() - last_ping >= PING_INTERVAL:
+                last_ping = time.monotonic()
+                self.send_raw("PING %s" % self.nick)
 
     def disconnect(self, message):
+        self.want_connected = False
+        self.auto_retry = False
+        self.connect_generation += 1
         sock, self.sock = self.sock, None
         if sock is not None:
             try:
@@ -600,6 +728,7 @@ class Client:
     # -- incoming lines -------------------------------------------------
 
     def handle_line(self, line):
+        self.last_recv = time.monotonic()
         prefix, command, params = parse_irc_line(line)
         sender = nick_from_prefix(prefix)
         from_server = "!" not in prefix
@@ -613,14 +742,12 @@ class Client:
     def _is_me(self, name):
         return name.lower() == self.nick.lower()
 
-    def _is_current(self, channel):
-        """True when the channel is the place you are talking in."""
-        return (self.current is not None
-                and channel.lower() == self.current.lower())
-
     def _on_ping(self, prefix, sender, from_server, params):
         token = params[-1] if params else ""
         self.send_raw("PONG :%s" % token)
+
+    def _on_pong(self, prefix, sender, from_server, params):
+        pass  # an answer to our ping; last_recv already noted it
 
     def _on_privmsg(self, prefix, sender, from_server, params):
         if len(params) < 2:
@@ -634,10 +761,7 @@ class Client:
             self.current = sender
             self.out.say("Private message from %s: %s" % (sender, text))
         elif is_channel_name(target):
-            if self._is_current(target):
-                self.out.say("%s: %s" % (sender, text))
-            else:
-                self.out.say("%s in %s: %s" % (sender, target, text))
+            self.out.say("%s: %s" % (sender, text))
         else:
             self.out.say("%s to %s: %s" % (sender, target, text))
 
@@ -663,10 +787,7 @@ class Client:
         kind, rest = ctcp
         if kind == "ACTION":
             if is_channel_name(target):
-                if self._is_current(target):
-                    self.out.say("%s %s." % (sender, rest))
-                else:
-                    self.out.say("%s %s in %s." % (sender, rest, target))
+                self.out.say("%s %s." % (sender, rest))
             else:
                 self.out.say("%s privately: %s (an action)" % (sender, rest))
         elif kind == "DCC":
@@ -694,10 +815,7 @@ class Client:
             self._changed()
         else:
             self._roster_add(channel, sender)
-            if self._is_current(channel):
-                self.out.say("%s joined." % sender)
-            else:
-                self.out.say("%s joined %s." % (sender, channel))
+            self.out.say("%s joined." % sender)
             self._changed()
 
     def _leave_channel(self, channel):
@@ -719,15 +837,10 @@ class Client:
             self._changed()
         else:
             self._roster_drop(channel, sender)
-            if self._is_current(channel):
-                if reason:
-                    self.out.say("%s left: %s" % (sender, reason))
-                else:
-                    self.out.say("%s left." % sender)
-            elif reason:
-                self.out.say("%s left %s: %s" % (sender, channel, reason))
+            if reason:
+                self.out.say("%s left: %s" % (sender, reason))
             else:
-                self.out.say("%s left %s." % (sender, channel))
+                self.out.say("%s left." % sender)
             self._changed()
 
     def _on_quit(self, prefix, sender, from_server, params):
@@ -769,18 +882,10 @@ class Client:
             self._changed()
         else:
             self._roster_drop(channel, target)
-            if self._is_current(channel):
-                if reason:
-                    self.out.say("%s kicked %s: %s"
-                                 % (sender, target, reason))
-                else:
-                    self.out.say("%s kicked %s." % (sender, target))
-            elif reason:
-                self.out.say("%s kicked %s from %s: %s"
-                             % (sender, target, channel, reason))
+            if reason:
+                self.out.say("%s kicked %s: %s" % (sender, target, reason))
             else:
-                self.out.say("%s kicked %s from %s."
-                             % (sender, target, channel))
+                self.out.say("%s kicked %s." % (sender, target))
             self._changed()
 
     def _on_mode(self, prefix, sender, from_server, params):
@@ -789,10 +894,7 @@ class Client:
         target = params[0]
         modes = " ".join(params[1:])
         if is_channel_name(target):
-            if self._is_current(target):
-                self.out.say("%s set mode %s." % (sender, modes))
-            else:
-                self.out.say("%s set mode %s in %s." % (sender, modes, target))
+            self.out.say("%s set mode %s." % (sender, modes))
         elif self._is_me(target):
             self.out.say("Your mode is now %s." % modes)
 
@@ -801,11 +903,7 @@ class Client:
             return
         channel, topic = params[0], strip_formatting(params[1])
         self.topics[channel.lower()] = (channel, topic)
-        if self._is_current(channel):
-            self.out.say("%s set the topic to: %s" % (sender, topic))
-        else:
-            self.out.say("%s set the topic of %s to: %s"
-                         % (sender, channel, topic))
+        self.out.say("%s set the topic to: %s" % (sender, topic))
 
     def _on_invite(self, prefix, sender, from_server, params):
         if len(params) < 2:
@@ -1166,6 +1264,9 @@ class _FakeSock:
     def sendall(self, data):
         self.sent.append(data)
 
+    def close(self):
+        pass
+
 
 def run_self_test():
     """Check parsing and messages without any network. True when all pass."""
@@ -1222,16 +1323,16 @@ def run_self_test():
 
     check("channel message",
           feed(":anna!u@h PRIVMSG #sona :hello there"),
-          ["anna in #sona: hello there"])
+          ["anna: hello there"])
     check("private message",
           feed(":ben!u@h PRIVMSG Test :hi you"),
           ["Private message from ben: hi you"])
     check("pm sets current", client.current, "ben")
     check("action in channel",
           feed(":anna!u@h PRIVMSG #sona :\x01ACTION waves\x01"),
-          ["anna waves in #sona."])
+          ["anna waves."])
     check("someone joins",
-          feed(":ben!u@h JOIN :#sona"), ["ben joined #sona."])
+          feed(":ben!u@h JOIN :#sona"), ["ben joined."])
     check("own join",
           feed(":Test!u@h JOIN #sona"), ["You joined #sona."])
     check("join sets current", client.current, "#sona")
@@ -1288,31 +1389,31 @@ def run_self_test():
           ["anna: hello again"])
     check("message in other channel",
           feed(":zoe!u@h PRIVMSG #other :hi there"),
-          ["zoe in #other: hi there"])
+          ["zoe: hi there"])
     check("action in current channel",
           feed(":anna!u@h PRIVMSG #sona :\x01ACTION smiles\x01"),
           ["anna smiles."])
     check("action in other channel",
           feed(":zoe!u@h PRIVMSG #other :\x01ACTION waves\x01"),
-          ["zoe waves in #other."])
+          ["zoe waves."])
     check("join in current channel",
           feed(":cara!u@h JOIN #sona"), ["cara joined."])
     check("join in other channel",
-          feed(":cara!u@h JOIN #other"), ["cara joined #other."])
+          feed(":cara!u@h JOIN #other"), ["cara joined."])
     check("part in current channel",
           feed(":cara!u@h PART #sona"), ["cara left."])
     check("part in other channel",
           feed(":cara!u@h PART #other :bye"),
-          ["cara left #other: bye"])
+          ["cara left: bye"])
     check("kick in other channel",
           feed(":anna!u@h KICK #other ben :spam"),
-          ["anna kicked ben from #other: spam"])
+          ["anna kicked ben: spam"])
     check("mode in other channel",
           feed(":anna!u@h MODE #other +o ben"),
-          ["anna set mode +o ben in #other."])
+          ["anna set mode +o ben."])
     check("topic in other channel",
           feed(":anna!u@h TOPIC #other :new day"),
-          ["anna set the topic of #other to: new day"])
+          ["anna set the topic to: new day"])
 
     out2 = _FakeOut()
     quiet = Client("Test", "Tester", out2)
@@ -1445,6 +1546,36 @@ def run_self_test():
     finally:
         tmp.cleanup()
 
+    out5 = _FakeOut()
+    dropped = Client("Test", "Tester", out5)
+    dropped.host = "example.com"
+    dropped.sock = _FakeSock()
+    dropped.channels = ["#sona"]
+    dropped.current = "#sona"
+    dropped.want_connected = True
+    check("drop tries again", dropped._on_drop(dropped.sock, 0), True)
+    check("drop keeps channels to rejoin", dropped.pending_joins, ["#sona"])
+    check("drop clears the line", dropped.sock, None)
+    check("drop arms retry", dropped.auto_retry, True)
+    check("drop says trying", out5.lines[-1],
+          "Connection to example.com is gone. Trying again... "
+          "Disconnect stops trying.")
+    check("stale reader stays quiet",
+          dropped._on_drop(_FakeSock(), 0), False)
+    check("fresh client not reconnecting",
+          Client("T", "T", _FakeOut()).reconnecting(), False)
+    dropped.want_connected = True
+    check("reconnecting with no line", dropped.reconnecting(), True)
+    dropped.disconnect("Bye")
+    check("disconnect stops trying", dropped.want_connected, False)
+    check("disconnect clears retry", dropped.auto_retry, False)
+    check("disconnect not reconnecting", dropped.reconnecting(), False)
+    quiet2 = Client("Test", "Tester", _FakeOut())
+    seen = len(quiet2.out.lines)
+    quiet2.handle_line(":srv PONG srv :abc123")
+    quiet2.handle_line("PONG :abc123")
+    check("pong stays quiet", len(quiet2.out.lines), seen)
+
     if failures:
         for failure in failures:
             print("FAIL: %s" % failure)
@@ -1527,6 +1658,8 @@ def run_gui():
             self.client = Client(nick, self.prefs["realname"] or "Sona user",
                                  GuiOut(self))
             self.client.on_change = lambda: GLib.idle_add(self._membership)
+            self.client.on_disconnect = lambda: GLib.idle_add(
+                self._client_dropped)
 
             accel = Gtk.AccelGroup()
             self.add_accel_group(accel)
@@ -1852,6 +1985,33 @@ def run_gui():
             self.update_status()
             return False
 
+        def _client_dropped(self):
+            """The line is gone; the client is trying again."""
+            self._refresh_server_states()
+            self.refresh_tree()
+            self.update_status()
+            return False
+
+        def _refresh_server_states(self):
+            """Update only the connected note behind each server.
+
+            The rows stay in place, so a screen reader does not lose
+            its place while chat comes in.
+            """
+            for child in self.server_list.get_children():
+                item = self.servers.get(child.server_name)
+                if item is None:
+                    continue
+                state = ""
+                if child.server_name == self.server_name:
+                    if self.client.connected():
+                        state = "connected"
+                    elif self.client.reconnecting():
+                        state = "connecting"
+                text = server_text(item, state)
+                if child.label.get_text() != text:
+                    self.set_row(child, text)
+
         def clear_log(self):
             self.log.get_buffer().set_text("")
             self.speak("Log cleared.")
@@ -1860,6 +2020,8 @@ def run_gui():
         def status_text(self):
             client = self.client
             if not client.connected():
+                if client.reconnecting() and self.server_name:
+                    return "Connecting to %s..." % self.server_name
                 return "Not connected."
             who = "Connected to %s as %s" % (self.server_name or client.host
                                              or "the server", client.nick)
@@ -1882,6 +2044,7 @@ def run_gui():
                 name = "Private message to %s" % current
             self.to_label.set_text_with_mnemonic(label)
             self.entry.get_accessible().set_name(name)
+            self._refresh_server_states()
 
         def where_am_i(self):
             self.speak(self.status_text())
@@ -1931,6 +2094,8 @@ def run_gui():
                 state = ""
                 if (name == self.server_name and self.client.connected()):
                     state = "connected"
+                elif (name == self.server_name and self.client.reconnecting()):
+                    state = "connecting"
                 item = self.row(server_text(self.servers[name], state))
                 item.server_name = name
                 box.add(item)
@@ -1967,14 +2132,19 @@ def run_gui():
         def connect_server(self, name):
             item = self.servers[name]
             nick = self.start_nick or self.prefs["nick"] or default_nick()
-            if self.client.connected():
+            same_server = (name == self.server_name)
+            if self.client.connected() or (self.client.reconnecting()
+                                            and not same_server):
                 self.client.disconnect("Changing server")
                 self._close_session_log()
             self.server_name = name
             self.client.nick = nick
             self.client.realname = self.prefs["realname"] or "Sona user"
             self.client.server_password = item["password"] or None
-            self.client.pending_joins = []
+            if not same_server:
+                # A new server starts fresh; trying the same one again
+                # keeps the channels it is rejoining.
+                self.client.pending_joins = []
             for room in item["channels"].split():
                 fixed = _fix_channel(room)
                 if fixed not in self.client.pending_joins:
@@ -1997,7 +2167,8 @@ def run_gui():
             self.refresh_servers(select=name)
 
         def disconnect(self):
-            if not self.client.connected():
+            if not self.client.connected() \
+                    and not self.client.reconnecting():
                 self.speak("Not connected.")
                 return
             name = self.server_name or "the server"
@@ -2168,7 +2339,8 @@ def run_gui():
                 return
             if not self.confirm("Remove %s from your servers?" % name):
                 return
-            if name == self.server_name and self.client.connected():
+            if name == self.server_name and (self.client.connected()
+                                             or self.client.reconnecting()):
                 self.disconnect()
             servers = dict(self.servers)
             del servers[name]

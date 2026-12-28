@@ -55,8 +55,9 @@ Servers are saved in `~/.config/sona-irc/servers.conf`, settings in
 `~/sona-irc-logs/`.
 
 The connection uses safe TLS on port 6697 unless you switch TLS off for
-that server. File sending (DCC) is refused with a plain message: it is
-not built in.
+that server. If the line drops, sona-irc tries again on its own and
+rejoins your channels; Disconnect stops it. File sending (DCC) is
+refused with a plain message: it is not built in.
 
 ## License
 
