@@ -1,30 +1,127 @@
 #!/usr/bin/env python3
-"""sona-irc: a small console IRC client for Sona Linux.
+"""sona-irc: IRC in a window made for screen readers.
 
-It prints one plain line per chat event, with no colors and no
-screen tricks, so a screen reader can read everything as it comes.
-Type /help inside the program for how to use it.
+Based on Sona Chat's window (sona-barnard), without the voice: no
+microphone, no speakers, no sound settings. Just IRC text chat: servers,
+channels and people, a log that is also spoken, and a message box.
+
+The window, from top to bottom (Tab moves between them, like Sona Chat):
+  Servers: the servers you saved. Enter connects or disconnects.
+  Channels and people: the channels you joined, and the people in the
+    channel you are talking in. Enter on a channel talks there, Enter on
+    a person writes private messages to them.
+  Log: everything that happens, which is also spoken.
+  Message box: Enter sends to your channel, or to the person chosen.
+    A line starting with / is a command, such as /join #sona.
+
+Usage:
+  sona-irc
+                        open the window
+  sona-irc --server HOST[:PORT] [--nick NAME] [--channel #room]
+                        open the window and connect to that server (added
+                        to the list if it is not there), as NAME when it
+                        is given, and join the channel. With the window
+                        open already, that window does it.
+  sona-irc --command "COMMAND"
+                        give the open window a line, for example
+                        --command "/join #sona" (see IRC Commands in Help)
+  sona-irc --self-test  run built-in checks without connecting anywhere
+  sona-irc --help       this text
 """
 
-import argparse
+__version__ = "0.2"
+
 import datetime
+import json
+import os
 import re
+import shutil
 import socket
 import ssl
+import subprocess
 import sys
+import tempfile
 import threading
 import time
-from pathlib import Path
 
-VERSION = "0.1"
+HOME = os.path.expanduser("~")
+IRC_DIR = os.path.join(HOME, ".config", "sona-irc")
+SERVER_FILE = os.path.join(IRC_DIR, "servers.conf")
+PREFS_FILE = os.path.join(IRC_DIR, "prefs.json")
+LOG_DIR = os.path.join(HOME, "sona-irc-logs")
+
+DEFAULT_PORT = 6697
 SEND_GAP = 0.4  # seconds between sent lines, to avoid flooding off
 CHANNEL_START = "#&+!"
+NICK_PREFIX = "@%+&~"
 
-# Places where the HELP.txt help file may live.
-HELP_NAMES = ("HELP.txt",)
-HELP_DIRS = (Path(__file__).resolve().parent,
-             Path("/usr/share/sona-irc"),
-             Path("/usr/local/share/sona-irc"))
+HELP_TEXT = """sona-irc keyboard help
+
+sona-irc is IRC chat in a window made for screen readers, based on Sona
+Chat's window. There is no voice here, only text.
+
+The window has views. Tab moves to the next one, Shift+Tab to the last one.
+  Servers: the servers you saved. Enter connects or disconnects.
+  Channels and people: the channels you joined, and the people in the
+    channel you are talking in.
+  Log: everything that happens. New lines are also spoken.
+  Message box: write to your channel, or to one person.
+F10 opens the menus; every action is in them. The Menu key, Shift+F10 or
+a right click opens a short menu for the list you are in.
+
+Anywhere in the window:
+  Control+L: clear the log. Control+I: say where you are.
+  Control+Comma: settings. F1: this help.
+  Control+Q: quit (you leave the server).
+
+In the Servers list:
+  Enter: connect to this server, or disconnect if you are on it.
+  Insert or Control+N: add a server. F2: change it. Delete: remove it.
+
+In the Channels and people list:
+  Enter on a channel: talk there.
+  Enter on a person: write private messages to them. Escape in the
+    message box, or Channels menu, writes to the channel again.
+
+Message box:
+  Enter sends. A line that starts with a slash is an IRC command, for
+  example /join #sona. IRC Commands in the Help menu lists them."""
+
+COMMAND_HELP = """IRC commands
+
+Type in the message box and press Enter. A line starting with / is a
+command. Two slashes start a normal line with one slash: //help says /help.
+
+/help
+  Show these commands.
+/server HOST [PORT] [tls or notls]
+  Connect. Safe TLS on port 6697 unless you say notls.
+  Example: /server chat.example.com
+/join #room [KEY]
+  Join a channel. You may leave out the #.
+/part [#room]
+  Leave a channel. Without a name it leaves the current one.
+/use NAME
+  Talk in another place: a channel you joined or a person.
+/msg NAME words...
+  Send a private message. Example: /msg Anna hello
+/me does something
+  Act it out. Example: /me waves
+/nick NEWNAME
+  Change your name.
+/names [#room]
+  List who is in a channel.
+/topic [#room] [new topic]
+  Show or set the topic of a channel.
+/whois NAME
+  Ask the server about someone.
+/channels
+  List the channels you are in and the current place.
+/quit
+  Leave chat and close sona-irc."""
+
+ABOUT_TEXT = ("sona-irc: IRC in a window made for screen readers, "
+              "based on Sona Chat's window. No voice, just text.")
 
 
 def parse_irc_line(line):
@@ -52,6 +149,12 @@ def is_channel_name(name):
     return bool(name) and name[0] in CHANNEL_START
 
 
+def _fix_channel(name):
+    if is_channel_name(name):
+        return name
+    return "#" + name
+
+
 _FORMAT_RE = re.compile(r"\x02|\x0f|\x16|\x1d|\x1f|\x11"
                         r"|\x03(?:\d{1,2}(?:,\d{1,2})?)?")
 
@@ -70,27 +173,234 @@ def split_ctcp(text):
     return None
 
 
-class Announcer:
-    """Prints one plain line at a time, and can also keep a log file."""
+def format_address(address, port):
+    if ":" in address:
+        return "[%s]:%s" % (address, port)
+    return "%s:%s" % (address, port)
 
-    def __init__(self, log_path=None):
-        self.lock = threading.Lock()
-        self.log = None
-        if log_path:
-            self.log = open(log_path, "a", encoding="utf-8")
 
-    def say(self, text):
-        stamp = datetime.datetime.now().strftime("%H:%M")
-        with self.lock:
-            print(text, flush=True)
-            if self.log is not None:
-                self.log.write("[%s] %s\n" % (stamp, text))
-                self.log.flush()
+def parse_address(raw):
+    """host, host:port or [ipv6]:port -> (host, port or None), or None."""
+    raw = raw.strip()
+    if not raw or any(c in raw for c in "\r\n "):
+        return None
+    match = re.fullmatch(r"\[([^\]]+)\](?::(\d+))?", raw)
+    if match:
+        return match.group(1), int(match.group(2)) if match.group(2) else None
+    match = re.fullmatch(r"([^:]+):(\d+)", raw)
+    if match:
+        return match.group(1), int(match.group(2))
+    if ":" in raw:
+        return raw, None      # a bare IPv6 address
+    return raw, None
 
-    def close(self):
-        if self.log is not None:
-            self.log.close()
-            self.log = None
+
+def default_nick():
+    """A first nick from your login and computer names."""
+    user = os.environ.get("USER", "")
+    host = socket.gethostname()
+    if user and host:
+        return "%s-%s" % (user, host)
+    return user or host or "sona-user"
+
+
+class ServerFileError(Exception):
+    pass
+
+
+def load_servers(path=None):
+    """The saved servers. Returns {name: server}.
+
+    A file that cannot be read raises ServerFileError. No file yet
+    means no servers.
+    """
+    path = path or SERVER_FILE
+    servers = {}
+    try:
+        handle = open(path, encoding="utf-8")
+    except FileNotFoundError:
+        return servers
+    except OSError as exc:
+        raise ServerFileError(exc.strerror)
+    current = None
+    with handle:
+        for number, raw in enumerate(handle.read().splitlines(), 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                if current is not None:
+                    finish_server(servers, current, number)
+                if line[1:-1].strip().lower() != "server":
+                    raise ServerFileError("line %d: unexpected section"
+                                          % number)
+                current = {"name": "", "address": "", "port": DEFAULT_PORT,
+                           "password": "", "channels": "", "tls": True}
+                continue
+            if current is None:
+                raise ServerFileError("line %d: a setting outside of "
+                                      "a [server] section" % number)
+            key, sep, value = raw.partition("=")
+            if not sep:
+                raise ServerFileError("line %d: expected key = value"
+                                      % number)
+            key = key.strip().lower()
+            if key == "password":
+                if value[:1] in (" ", "\t"):
+                    value = value[1:]
+            else:
+                value = value.strip()
+            if key == "name":
+                current["name"] = value
+            elif key in ("address", "host"):
+                current["address"] = value
+            elif key == "port":
+                if not value.isdigit() or not 1 <= int(value) <= 65535:
+                    raise ServerFileError("line %d: invalid port" % number)
+                current["port"] = int(value)
+            elif key == "password":
+                current["password"] = value
+            elif key == "channels":
+                current["channels"] = value
+            elif key == "tls":
+                current["tls"] = value.strip().lower() in ("1", "true",
+                                                           "yes", "on")
+            else:
+                raise ServerFileError("line %d: unknown setting %s"
+                                      % (number, key))
+        if current is not None:
+            finish_server(servers, current, number)
+    return servers
+
+
+def finish_server(servers, current, number):
+    if not current["name"]:
+        raise ServerFileError("near line %d: a server without a name"
+                              % number)
+    if not current["address"]:
+        raise ServerFileError("near line %d: a server without an address"
+                              % number)
+    servers[current["name"]] = current
+
+
+def write_private(path, text):
+    """Write a file only you can read, all at once."""
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-",
+                               dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def save_servers(servers, path=None):
+    """Write the server list. Passwords stay in a file only you can read."""
+    out = ["# sona-irc server list",
+           "# Passwords are stored only when provided; "
+           "this file is written with mode 0600.", ""]
+    for name in sorted(servers):
+        item = servers[name]
+        for value in (item["name"], item["address"], item["password"],
+                      item["channels"]):
+            if "\n" in value or "\r" in value:
+                raise ValueError("A server setting cannot contain "
+                                 "a line break.")
+        out += ["[server]", "name = %s" % item["name"],
+                "address = %s" % item["address"],
+                "port = %s" % item["port"],
+                "password = %s" % item["password"],
+                "channels = %s" % item["channels"],
+                "tls = %s" % ("true" if item["tls"] else "false"), ""]
+    write_private(path or SERVER_FILE, "\n".join(out) + "\n")
+
+
+def server_text(item, state=""):
+    text = "%s, %s" % (item["name"],
+                       format_address(item["address"], item["port"]))
+    if item.get("password"):
+        text += ", with password"
+    if state:
+        text += ", " + state
+    return text
+
+
+DEFAULT_PREFS = {
+    "nick": "",
+    "realname": "Sona user",
+    "quit_message": "Leaving",
+    "speak": True,
+    "sounds": True,
+    "session_logs": False,
+    "auto_connect": False,
+    "last_server": "",
+}
+
+
+def read_prefs(path=None):
+    """Your settings, or the defaults when there are none yet."""
+    prefs = dict(DEFAULT_PREFS)
+    try:
+        with open(path or PREFS_FILE, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (FileNotFoundError, OSError, ValueError):
+        return prefs
+    if isinstance(data, dict):
+        for key in DEFAULT_PREFS:
+            if key in data and type(data[key]) is type(DEFAULT_PREFS[key]):
+                prefs[key] = data[key]
+    return prefs
+
+
+def save_prefs(prefs, path=None):
+    """Write your settings."""
+    target = path or PREFS_FILE
+    os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+    with open(target, "w", encoding="utf-8") as handle:
+        json.dump({key: prefs.get(key, DEFAULT_PREFS[key])
+                   for key in DEFAULT_PREFS}, handle, indent=2)
+        handle.write("\n")
+
+
+def parse_options(argv):
+    """The command line's options: a dict, or a ValueError saying why not."""
+    names = {"--server": "server", "--nick": "nick",
+             "--channel": "channel", "--command": "command"}
+    switches = {"--self-test": "self_test"}
+    got = {}
+    args = list(argv)
+    while args:
+        arg = args.pop(0)
+        key, eq, value = arg.partition("=")
+        if key in switches and not eq:
+            got[switches[key]] = True
+            continue
+        if key not in names:
+            raise ValueError("unknown option %s" % arg)
+        if not eq:
+            if not args:
+                raise ValueError("%s needs a value" % arg)
+            value = args.pop(0)
+        value = value.strip()
+        if not value:
+            raise ValueError("%s needs a value" % key)
+        got[names[key]] = value
+    if ("nick" in got or "channel" in got) and "server" not in got:
+        raise ValueError("--nick and --channel go with --server")
+    if "server" in got:
+        host, _, port = got["server"].rpartition(":")
+        if host and port.isdigit():
+            got["host"], got["port"] = host.strip("[]"), int(port)
+        else:
+            got["host"], got["port"] = got["server"], DEFAULT_PORT
+    return got
 
 
 class Client:
@@ -110,7 +420,59 @@ class Client:
         self.current = None
         self.pending_joins = []
         self.names_parts = {}
+        self.roster = {}
+        self.topics = {}
         self.running = True
+        self.on_change = None
+
+    @staticmethod
+    def bare_nick(token):
+        """A name from the list without its @, % or + in front."""
+        return token.lstrip(NICK_PREFIX) or token
+
+    def _changed(self):
+        """The channels or people changed; the window redraws its list."""
+        if self.on_change is not None:
+            try:
+                self.on_change()
+            except Exception:
+                pass
+
+    def _roster_add(self, channel, token):
+        entry = self.roster.setdefault(channel.lower(),
+                                       {"name": channel, "nicks": []})
+        entry["name"] = channel
+        bare = self.bare_nick(token).lower()
+        for old in entry["nicks"]:
+            if self.bare_nick(old).lower() == bare:
+                return
+        entry["nicks"].append(token)
+
+    def _roster_drop(self, channel, nick):
+        entry = self.roster.get(channel.lower())
+        if entry is None:
+            return
+        low = nick.lower()
+        entry["nicks"] = [token for token in entry["nicks"]
+                          if self.bare_nick(token).lower() != low]
+
+    def _roster_drop_everywhere(self, nick):
+        low = nick.lower()
+        for entry in self.roster.values():
+            entry["nicks"] = [token for token in entry["nicks"]
+                              if self.bare_nick(token).lower() != low]
+
+    def _roster_rename(self, old, new):
+        low = old.lower()
+        for entry in self.roster.values():
+            nicks = []
+            for token in entry["nicks"]:
+                if self.bare_nick(token).lower() == low:
+                    prefix = token[:len(token) - len(token.lstrip(NICK_PREFIX))]
+                    nicks.append(prefix + new)
+                else:
+                    nicks.append(token)
+            entry["nicks"] = nicks
 
     # -- sending ------------------------------------------------------
 
@@ -139,7 +501,8 @@ class Client:
     def need_connection(self):
         if self.connected():
             return True
-        self.out.say("You are not connected. Type /server HOST first.")
+        self.out.say("You are not connected. Choose a server and "
+                     "press Enter first.")
         return False
 
     # -- connecting ---------------------------------------------------
@@ -151,6 +514,8 @@ class Client:
         self.channels = []
         self.current = None
         self.names_parts = {}
+        self.roster = {}
+        self.topics = {}
         self.out.say("Connecting to %s on port %d..." % (host, port))
         try:
             raw = socket.create_connection((host, port), timeout=20)
@@ -168,7 +533,7 @@ class Client:
         else:
             self.sock = raw
         self.host = host
-        # pending_joins is kept: it holds the channel from the command line.
+        # pending_joins is kept: it holds the channels to join.
         if self.server_password:
             self.send_raw("PASS %s" % self.server_password)
         self.send_raw("NICK %s" % self.nick)
@@ -202,10 +567,14 @@ class Client:
                 self.registered = False
                 self.channels = []
                 self.current = None
+                self.roster = {}
+                self.topics = {}
                 if self.running:
                     self.out.say("Connection to %s is gone. "
-                                 "Type /server HOST to connect again, "
-                                 "or /quit to leave." % self.host)
+                                 "Choose a server and press Enter to connect "
+                                 "again, or press Control+Q to leave."
+                                 % self.host)
+                    self._changed()
 
     def disconnect(self, message):
         sock, self.sock = self.sock, None
@@ -294,7 +663,7 @@ class Client:
                          "sona-irc cannot take files." % sender)
         elif kind == "VERSION":
             self.send_raw("NOTICE %s :\x01VERSION sona-irc %s\x01"
-                          % (sender, VERSION))
+                          % (sender, __version__))
         elif kind == "PING":
             self.send_raw("NOTICE %s :\x01PING %s\x01" % (sender, rest))
         elif kind == "TIME":
@@ -309,13 +678,19 @@ class Client:
             if channel not in self.channels:
                 self.channels.append(channel)
             self.current = channel
+            self.send_raw("NAMES %s" % channel)
             self.out.say("You joined %s." % channel)
+            self._changed()
         else:
+            self._roster_add(channel, sender)
             self.out.say("%s joined %s." % (sender, channel))
+            self._changed()
 
     def _leave_channel(self, channel):
         if channel in self.channels:
             self.channels.remove(channel)
+        self.roster.pop(channel.lower(), None)
+        self.topics.pop(channel.lower(), None)
         if self.current == channel:
             self.current = self.channels[-1] if self.channels else None
 
@@ -327,17 +702,23 @@ class Client:
         if self._is_me(sender):
             self._leave_channel(channel)
             self.out.say("You left %s." % channel)
-        elif reason:
-            self.out.say("%s left %s: %s" % (sender, channel, reason))
+            self._changed()
         else:
-            self.out.say("%s left %s." % (sender, channel))
+            self._roster_drop(channel, sender)
+            if reason:
+                self.out.say("%s left %s: %s" % (sender, channel, reason))
+            else:
+                self.out.say("%s left %s." % (sender, channel))
+            self._changed()
 
     def _on_quit(self, prefix, sender, from_server, params):
         reason = params[0] if params else ""
+        self._roster_drop_everywhere(sender)
         if reason:
             self.out.say("%s quit: %s" % (sender, reason))
         else:
             self.out.say("%s quit." % sender)
+        self._changed()
 
     def _on_nick(self, prefix, sender, from_server, params):
         if not params:
@@ -345,11 +726,13 @@ class Client:
         new = params[0]
         if self.current is not None and self.current.lower() == sender.lower():
             self.current = new
+        self._roster_rename(sender, new)
         if self._is_me(sender):
             self.nick = new
             self.out.say("You are now called %s." % new)
         else:
             self.out.say("%s is now called %s." % (sender, new))
+        self._changed()
 
     def _on_kick(self, prefix, sender, from_server, params):
         if len(params) < 2:
@@ -364,12 +747,16 @@ class Client:
             else:
                 self.out.say("You were kicked from %s by %s."
                              % (channel, sender))
-        elif reason:
-            self.out.say("%s kicked %s from %s: %s"
-                         % (sender, target, channel, reason))
+            self._changed()
         else:
-            self.out.say("%s kicked %s from %s."
-                         % (sender, target, channel))
+            self._roster_drop(channel, target)
+            if reason:
+                self.out.say("%s kicked %s from %s: %s"
+                             % (sender, target, channel, reason))
+            else:
+                self.out.say("%s kicked %s from %s."
+                             % (sender, target, channel))
+            self._changed()
 
     def _on_mode(self, prefix, sender, from_server, params):
         if not params:
@@ -384,8 +771,10 @@ class Client:
     def _on_topic(self, prefix, sender, from_server, params):
         if len(params) < 2:
             return
+        channel, topic = params[0], strip_formatting(params[1])
+        self.topics[channel.lower()] = (channel, topic)
         self.out.say("%s set the topic of %s to: %s"
-                     % (sender, params[0], strip_formatting(params[1])))
+                     % (sender, channel, topic))
 
     def _on_invite(self, prefix, sender, from_server, params):
         if len(params) < 2:
@@ -409,10 +798,12 @@ class Client:
             self.pending_joins = []
         elif command == "332":
             if len(params) >= 3:
-                self.out.say("Topic of %s is: %s"
-                             % (params[1], strip_formatting(params[2])))
+                channel, topic = params[1], strip_formatting(params[2])
+                self.topics[channel.lower()] = (channel, topic)
+                self.out.say("Topic of %s is: %s" % (channel, topic))
         elif command == "331":
             if len(params) >= 2:
+                self.topics.pop(params[1].lower(), None)
                 self.out.say("No topic is set for %s." % params[1])
         elif command == "333":
             if len(params) >= 4:
@@ -432,11 +823,14 @@ class Client:
             if len(params) >= 2:
                 channel = params[1]
                 names = self.names_parts.pop(channel.lower(), [])
+                self.roster[channel.lower()] = {"name": channel,
+                                                "nicks": list(names)}
                 if names:
                     self.out.say("People in %s: %s."
                                  % (channel, ", ".join(names)))
                 else:
                     self.out.say("Nobody is in %s." % channel)
+                self._changed()
         elif command == "433":
             self._on_nick_taken(params)
         elif command in ("372", "375", "376"):
@@ -475,25 +869,6 @@ _ERROR_HINTS = {
 }
 
 
-def find_help_file():
-    """Find the HELP.txt help file next to the program or installed."""
-    for folder in HELP_DIRS:
-        for name in HELP_NAMES:
-            path = folder / name
-            if path.is_file():
-                return path
-    return None
-
-
-def read_help_file():
-    """Read the help file. Returns its lines, or a short fallback."""
-    path = find_help_file()
-    if path is None:
-        return ["Help file is missing. Commands: /server /join /part "
-                "/use /msg /me /nick /names /topic /whois /channels /quit."]
-    return path.read_text(encoding="utf-8").splitlines()
-
-
 def handle_user_line(client, line):
     """Handle one line the user typed. False means the program should end."""
     out = client.out
@@ -518,7 +893,7 @@ def say_current(client, text):
     """Say a plain line in the current place."""
     if client.current is None:
         client.out.say("You are not talking anywhere yet. "
-                       "Type /join #room to join a channel.")
+                       "Join a channel first.")
         return True
     if not client.need_connection():
         return True
@@ -531,7 +906,7 @@ def say_current(client, text):
 
 
 def cmd_help(client, arg):
-    for text in read_help_file():
+    for text in COMMAND_HELP.splitlines():
         client.out.say(text)
     return True
 
@@ -556,12 +931,6 @@ def cmd_server(client, arg):
         port = 6697 if use_tls else 6667
     client.connect(host, port, use_tls)
     return True
-
-
-def _fix_channel(name):
-    if is_channel_name(name):
-        return name
-    return "#" + name
 
 
 def cmd_join(client, arg):
@@ -637,7 +1006,7 @@ def cmd_me(client, arg):
         return True
     if client.current is None:
         client.out.say("You are not talking anywhere yet. "
-                       "Type /join #room to join a channel.")
+                       "Join a channel first.")
         return True
     if not client.need_connection():
         return True
@@ -748,72 +1117,6 @@ _USER_COMMANDS = {
 }
 
 
-def build_parser():
-    parser = argparse.ArgumentParser(
-        prog="sona-irc", add_help=False,
-        description="A small console IRC client for Sona Linux.")
-    parser.add_argument("nick", nargs="?",
-                        help="Your chat name.")
-    parser.add_argument("server", nargs="?",
-                        help="Server to connect to.")
-    parser.add_argument("channel", nargs="?",
-                        help="Channel to join, such as #sona.")
-    parser.add_argument("--port", type=int, default=None,
-                        help="Port. Default 6697 with TLS, else 6667.")
-    parser.add_argument("--no-tls", dest="tls", action="store_false",
-                        default=True, help="Plain connection, no TLS.")
-    parser.add_argument("--realname", default="Sona user",
-                        help="Name shown for /whois.")
-    parser.add_argument("--server-password", default=None,
-                        help="Server password, sent with PASS.")
-    parser.add_argument("--log", default=None,
-                        help="Also write every line to FILE with times.")
-    parser.add_argument("-h", "--help", dest="help", action="store_true",
-                        help="Show the help file and stop.")
-    parser.add_argument("--self-test", action="store_true",
-                        help="Run built-in checks without connecting.")
-    return parser
-
-
-def main(argv=None):
-    args = build_parser().parse_args(argv)
-    if args.help:
-        for text in read_help_file():
-            print(text)
-        return 0
-    if args.self_test:
-        return 0 if run_self_test() else 1
-    if not args.nick:
-        print("Type: sona-irc NICK [SERVER] [#room]")
-        print("Example: sona-irc Anna chat.example.com \"#sona\"")
-        print("Type sona-irc --help for the full help.")
-        return 2
-    out = Announcer(args.log)
-    client = Client(args.nick, args.realname, out,
-                    server_password=args.server_password)
-    if args.channel:
-        client.pending_joins.append(_fix_channel(args.channel))
-    if args.server:
-        port = args.port if args.port else (6697 if args.tls else 6667)
-        client.connect(args.server, port, args.tls)
-    else:
-        out.say("Welcome to sona-irc. Type /server HOST to connect, "
-                "or /help for help.")
-    try:
-        while client.running:
-            try:
-                line = input()
-            except EOFError:
-                break
-            if not handle_user_line(client, line.rstrip("\n")):
-                break
-    except KeyboardInterrupt:
-        pass
-    finally:
-        client.quit("Leaving")
-    return 0
-
-
 class _FakeOut:
     def __init__(self):
         self.lines = []
@@ -840,6 +1143,16 @@ def run_self_test():
         if not got.startswith(start):
             failures.append("%s: got %r, want start %r" % (name, got, start))
 
+    def check_raises(name, func):
+        count[0] += 1
+        try:
+            func()
+        except ValueError:
+            return
+        except ServerFileError:
+            return
+        failures.append("%s: no error raised" % name)
+
     check("parse privmsg",
           parse_irc_line(":anna!u@h PRIVMSG #sona :hello there"),
           ("anna!u@h", "PRIVMSG", ["#sona", "hello there"]))
@@ -855,6 +1168,10 @@ def run_self_test():
     check("ctcp action", split_ctcp("\x01ACTION waves\x01"),
           ("ACTION", "waves"))
     check("ctcp none", split_ctcp("hello"), None)
+    check("fix channel", _fix_channel("sona"), "#sona")
+    check("fix channel kept", _fix_channel("#sona"), "#sona")
+    check("bare nick", Client.bare_nick("@anna"), "anna")
+    check("bare nick plain", Client.bare_nick("ben"), "ben")
 
     out = _FakeOut()
     client = Client("Test", "Tester", out)
@@ -933,8 +1250,7 @@ def run_self_test():
     handle_user_line(quiet, "hello")
     check("bare line nowhere",
           out2.lines,
-          ["You are not talking anywhere yet. "
-           "Type /join #room to join a channel."])
+          ["You are not talking anywhere yet. Join a channel first."])
     handle_user_line(quiet, "/bogus")
     check("unknown command",
           out2.lines[-1],
@@ -943,12 +1259,111 @@ def run_self_test():
     check("channels empty",
           out2.lines[-2:],
           ["You are in no channel.", "Current: nowhere."])
+    handle_user_line(quiet, "/help")
+    check("help first line", out2.lines[-len(COMMAND_HELP.splitlines())],
+          "IRC commands")
 
-    help_lines = read_help_file()
-    count[0] += 1
-    if not help_lines or "sona-irc" not in help_lines[0]:
-        failures.append("help file: first line is %r"
-                        % (help_lines[:1],))
+    out3 = _FakeOut()
+    tracked = Client("Test", "Tester", out3)
+
+    def feed3(line):
+        tracked.handle_line(line)
+
+    feed3(":Test!u@h JOIN #sona")
+    check("roster own join",
+          tracked.roster.get("#sona", {}).get("nicks", None), None)
+    feed3(":ben!u@h JOIN #sona")
+    feed3(":anna!u@h JOIN #sona")
+    check("roster joins",
+          tracked.roster["#sona"]["nicks"], ["ben", "anna"])
+    feed3(":ben!u@h PART #sona")
+    check("roster part", tracked.roster["#sona"]["nicks"], ["anna"])
+    feed3(":anna!u@h NICK :alice")
+    check("roster rename", tracked.roster["#sona"]["nicks"], ["alice"])
+    feed3(":alice!u@h QUIT :gone")
+    check("roster quit", tracked.roster["#sona"]["nicks"], [])
+    feed3(":srv 353 Test = #sona :@anna +ben")
+    feed3(":srv 366 Test #sona :End.")
+    check("roster names", tracked.roster["#sona"]["nicks"],
+          ["@anna", "+ben"])
+    feed3(":anna!u@h KICK #sona ben :spam")
+    check("roster kick", tracked.roster["#sona"]["nicks"], ["@anna"])
+    feed3(":Test!u@h PART #sona")
+    check("roster left", "#sona" in tracked.roster, False)
+
+    feed3(":Test!u@h JOIN #talks")
+    feed3(":srv 332 Test #talks :a fine topic")
+    check("topic stored", tracked.topics.get("#talks"),
+          ("#talks", "a fine topic"))
+    feed3(":anna!u@h TOPIC #talks :a new topic")
+    check("topic event", tracked.topics.get("#talks"),
+          ("#talks", "a new topic"))
+    feed3(":srv 331 Test #talks :No topic.")
+    check("topic cleared", "#talks" in tracked.topics, False)
+
+    check("address plain", parse_address("example.com"),
+          ("example.com", None))
+    check("address port", parse_address("example.com:6697"),
+          ("example.com", 6697))
+    check("address ipv6", parse_address("[::1]:6697"), ("::1", 6697))
+    check("address spaces", parse_address("not a host"), None)
+    check("address empty", parse_address(""), None)
+
+    options = parse_options(["--server", "example.com:6667",
+                             "--nick", "Anna", "--channel", "#sona"])
+    check("options server", (options["host"], options["port"]),
+          ("example.com", 6667))
+    check("options nick", options["nick"], "Anna")
+    check("options channel", options["channel"], "#sona")
+    check("options default port",
+          parse_options(["--server", "example.com"])["port"], 6697)
+    check("options equals",
+          parse_options(["--server=example.com"])["host"], "example.com")
+    check("options command",
+          parse_options(["--command", "/join #sona"])["command"], "/join #sona")
+    check_raises("options unknown", lambda: parse_options(["--bogus"]))
+    check_raises("options nick alone",
+                 lambda: parse_options(["--nick", "Anna"]))
+    check_raises("options channel alone",
+                 lambda: parse_options(["--channel", "#sona"]))
+    check_raises("options empty value",
+                 lambda: parse_options(["--server", "  "]))
+
+    tmp = tempfile.TemporaryDirectory()
+    servers_path = os.path.join(tmp.name, "servers.conf")
+    prefs_path = os.path.join(tmp.name, "prefs.json")
+    try:
+        check("servers missing", load_servers(servers_path), {})
+        servers = {
+            "Plain": {"name": "Plain", "address": "chat.example.com",
+                      "port": 6667, "password": "", "channels": "#a #b",
+                      "tls": False},
+            "Safe": {"name": "Safe", "address": "irc.example.org",
+                     "port": 6697, "password": "secret", "channels": "",
+                     "tls": True},
+        }
+        save_servers(servers, servers_path)
+        check("servers round trip", load_servers(servers_path), servers)
+        with open(servers_path, "w", encoding="utf-8") as handle:
+            handle.write("[server]\nname = No Address\n")
+        check_raises("servers no address",
+                     lambda: load_servers(servers_path))
+        with open(servers_path, "w", encoding="utf-8") as handle:
+            handle.write("name = outside\n")
+        check_raises("servers outside section",
+                     lambda: load_servers(servers_path))
+
+        check("prefs missing", read_prefs(prefs_path), DEFAULT_PREFS)
+        prefs = dict(DEFAULT_PREFS)
+        prefs["nick"] = "Anna"
+        prefs["speak"] = False
+        save_prefs(prefs, prefs_path)
+        check("prefs round trip", read_prefs(prefs_path), prefs)
+        with open(prefs_path, "w", encoding="utf-8") as handle:
+            handle.write("not json")
+        check("prefs corrupt", read_prefs(prefs_path), DEFAULT_PREFS)
+    finally:
+        tmp.cleanup()
 
     if failures:
         for failure in failures:
@@ -960,9 +1375,1242 @@ def run_self_test():
     return True
 
 
+# ---------- the window ----------
+
+def run_gui():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk, Gdk, Gio, GLib, GObject
+    gi.require_version("Atk", "1.0")
+    from gi.repository import Atk
+
+    SOUNDS = [
+        ["sona-sounds", "play", "message-new-instant", "message", "bell"],
+        ["canberra-gtk-play", "-i", "message-new-instant"],
+    ]
+    ROLE_WORDS = {"~": "owner", "&": "protected", "@": "operator",
+                  "%": "half-operator", "+": "voice"}
+
+    def start(command):
+        try:
+            subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+            return True
+        except OSError:
+            return False
+
+    class GuiOut:
+        """Takes the client's lines from any thread and shows them in order."""
+
+        def __init__(self, window):
+            self.window = window
+            self.lock = threading.Lock()
+            self.pending = []
+            self.scheduled = False
+
+        def say(self, text):
+            with self.lock:
+                self.pending.append(text)
+                if not self.scheduled:
+                    self.scheduled = True
+                    GLib.idle_add(self._pump)
+
+        def _pump(self):
+            while True:
+                with self.lock:
+                    if not self.pending:
+                        self.scheduled = False
+                        return False
+                    text = self.pending.pop(0)
+                self.window.show_line(text)
+
+        def close(self):
+            pass
+
+    class IrcWindow(Gtk.ApplicationWindow):
+        def __init__(self, app):
+            super().__init__(application=app, title="sona-irc")
+            self.set_default_size(680, 700)
+            self.announce_ok = ("announcement"
+                                in GObject.signal_list_names(Atk.Object))
+            self.prefs = read_prefs()
+            self.servers = {}
+            self.servers_error = None
+            self.server_name = ""
+            self.start_nick = ""
+            self.start_channel = ""
+            self.session_log = None
+            self.quitting = False
+            self._display_accel = Gtk.AccelGroup()
+            nick = self.prefs["nick"] or default_nick()
+            self.client = Client(nick, self.prefs["realname"] or "Sona user",
+                                 GuiOut(self))
+            self.client.on_change = lambda: GLib.idle_add(self._membership)
+
+            accel = Gtk.AccelGroup()
+            self.add_accel_group(accel)
+            vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            self.add(vbox)
+
+            menubar = Gtk.MenuBar()
+            vbox.pack_start(menubar, False, False, 0)
+            self.server_actions = [
+                ("_Connect or Disconnect", self.toggle_connect, "Return", None),
+                ("_Disconnect", self.disconnect, None, None),
+                (None, None, None, None),
+                ("_Add a Server", self.add_server, "<Control>n", accel),
+                ("C_hange Server", self.edit_server, "F2", None),
+                ("_Remove Server", self.remove_server, "Delete", None),
+                (None, None, None, None),
+                ("_Quit", self.quit_window, "<Control>q", accel),
+            ]
+            self.channel_actions = [
+                ("_Join a Channel...", self.join_channel, None, None),
+                ("_Leave Channel", self.leave_channel, None, None),
+                (None, None, None, None),
+                ("_Talk Here, or Private Messages", self.tree_enter,
+                 "Return", None),
+                ("_Write to the Channel Again", self.write_to_channel,
+                 None, None),
+                (None, None, None, None),
+                ("_People", self.show_people, None, None),
+                ("_Topic...", self.show_topic, None, None),
+                ("_Who Is...", self.show_whois, None, None),
+            ]
+            self.log_actions = [
+                ("_Clear the Log", self.clear_log, "<Control>l", accel),
+                ("Save the Log _As...", self.save_log, None, None),
+                (None, None, None, None),
+                ("Save _Session Logs, On or Off",
+                 self.toggle_session_logs, None, None),
+                ("Open the Logs _Folder", self.open_logs_folder, None, None),
+            ]
+            menubar.append(self.make_menu("_Server", self.server_actions))
+            menubar.append(self.make_menu("_Channels", self.channel_actions))
+            menubar.append(self.make_menu("_Log", self.log_actions))
+            menubar.append(self.make_menu("Se_ttings", [
+                ("_Settings...", self.show_settings, "<Control>comma", accel),
+            ]))
+            menubar.append(self.make_menu("_Help", [
+                ("_Keyboard Help", self.show_help, "F1", accel),
+                ("_IRC Commands", self.show_commands, None, None),
+                ("_About", self.show_about, None, None),
+            ]))
+
+            self.status_label = Gtk.Label(xalign=0)
+            self.status_label.set_margin_start(6)
+            self.status_label.set_line_wrap(True)
+            vbox.pack_start(self.status_label, False, False, 2)
+
+            vbox.pack_start(self.heading("Servers"), False, False, 0)
+            self.server_list = self.make_list("Servers", self.on_servers_key,
+                                              self.server_menu)
+            sscroll = self.scrolled(self.server_list, 90)
+            vbox.pack_start(sscroll, False, True, 0)
+            vbox.pack_start(self.button_row([
+                ("Connect", self.connect_selected), ("Disconnect", self.disconnect),
+                ("Add Server", self.add_server), ("Change", self.edit_server),
+                ("Remove", self.remove_server)]), False, False, 0)
+
+            vbox.pack_start(self.heading("Channels and people"), False, False, 0)
+            self.tree_list = self.make_list("Channels and people",
+                                            self.on_tree_key, self.tree_menu)
+            tscroll = self.scrolled(self.tree_list, 200)
+            vbox.pack_start(tscroll, True, True, 0)
+            vbox.pack_start(self.button_row([
+                ("Talk", self.tree_enter), ("Join", self.join_channel),
+                ("Leave", self.leave_channel), ("People", self.show_people),
+                ("Topic", self.show_topic), ("Who Is", self.show_whois)]),
+                False, False, 0)
+
+            vbox.pack_start(self.heading("Log"), False, False, 0)
+            self.log = Gtk.TextView()
+            self.log.set_editable(False)
+            self.log.set_cursor_visible(True)
+            self.log.set_wrap_mode(Gtk.WrapMode.WORD)
+            self.log.get_accessible().set_name("Log")
+            lscroll = self.scrolled(self.log, 160)
+            vbox.pack_start(lscroll, True, True, 0)
+
+            send_box = Gtk.Box(spacing=6)
+            send_box.set_margin_start(6)
+            send_box.set_margin_end(6)
+            self.to_label = Gtk.Label.new_with_mnemonic("_Message:")
+            send_box.pack_start(self.to_label, False, False, 0)
+            self.entry = Gtk.Entry()
+            self.entry.set_hexpand(True)
+            self.entry.set_placeholder_text("Type here, Enter sends, /help helps")
+            self.entry.get_accessible().set_name("Message")
+            self.to_label.set_mnemonic_widget(self.entry)
+            self.entry.connect("activate", lambda w: self.send_message())
+            self.entry.connect("key-press-event", self.on_entry_key)
+            send_box.pack_start(self.entry, True, True, 0)
+            send = Gtk.Button.new_with_mnemonic("_Send")
+            send.set_can_focus(False)
+            send.connect("clicked", lambda w: self.send_message())
+            send_box.pack_start(send, False, False, 0)
+            vbox.pack_start(send_box, False, False, 4)
+
+            # Tab and Shift+Tab go from view to view (on_window_key).
+            self.views = [self.server_list, self.tree_list, self.log,
+                          self.entry]
+            self.connect("key-press-event", self.on_window_key)
+            self.connect("delete-event", self.on_delete)
+
+            self.reload_servers()
+            self.refresh_servers(select=self.prefs.get("last_server"))
+            self.refresh_tree()
+            self.update_status()
+            self.log_add("Press F1 for keyboard help, F10 for the menus.",
+                         speak=False)
+            if self.servers_error:
+                self.log_add("The server list could not be read: %s. "
+                             "It is left as it is until you add a server."
+                             % self.servers_error)
+            if self.prefs.get("auto_connect"):
+                last = self.prefs.get("last_server")
+                if last in self.servers:
+                    GLib.idle_add(lambda: self.connect_server(last) and False)
+
+        def open_server(self, options):
+            """--server, --nick and --channel: connect there and join.
+
+            The server is added to the list when it is not in it; when
+            sona-irc is on it already, it only joins the channel."""
+            host, port = options["host"], options["port"]
+            name = None
+            for candidate, item in self.servers.items():
+                if (item["address"].lower() == host.lower()
+                        and item["port"] == port):
+                    name = candidate
+                    break
+            if name is None:
+                if self.servers_error:
+                    self.log_add("%s could not be added: the server list "
+                                 "could not be read." % host)
+                    return
+                name = host
+                while name in self.servers:
+                    name += " (2)"
+                servers = dict(self.servers)
+                servers[name] = {"name": name, "address": host, "port": port,
+                                 "password": "", "channels": "", "tls": True}
+                if not self.write_servers(servers):
+                    return
+                self.servers = servers
+                self.refresh_servers(select=name)
+                self.log_add("%s is added to your servers." % name,
+                             speak=False)
+            self.start_nick = options.get("nick", "")
+            channel = options.get("channel", "")
+            if self.client.connected() and name == self.server_name:
+                if channel:
+                    self.run_line("/join %s" % channel)
+                return
+            self.start_channel = channel
+            self.connect_server(name)
+
+        def remote_command(self, options):
+            """--command from a script: the open window runs the line."""
+            self.run_line(options["command"])
+
+        # ---------- building ----------
+        def heading(self, text):
+            lab = Gtk.Label(xalign=0)
+            lab.set_markup("<b>%s</b>" % GLib.markup_escape_text(text))
+            lab.set_margin_start(6)
+            lab.set_margin_top(4)
+            return lab
+
+        def scrolled(self, widget, height):
+            scrolled = Gtk.ScrolledWindow()
+            scrolled.set_policy(Gtk.PolicyType.NEVER,
+                                Gtk.PolicyType.AUTOMATIC)
+            scrolled.set_min_content_height(height)
+            scrolled.add(widget)
+            return scrolled
+
+        def make_list(self, name, on_key, menu):
+            box = Gtk.ListBox()
+            box.set_selection_mode(Gtk.SelectionMode.BROWSE)
+            box.get_accessible().set_name(name)
+            box.connect("key-press-event", on_key)
+            box.connect("popup-menu", lambda w: menu(None) or True)
+            box.connect("button-press-event",
+                        lambda w, e: self.on_click(w, e, menu))
+            hold = Gtk.GestureLongPress.new(box)
+            hold.set_touch_only(True)
+            hold.connect("pressed", self.on_held, box, menu)
+            box.hold = hold
+            return box
+
+        def button_row(self, items):
+            """Buttons for the mouse and touch. They never take the keyboard
+            focus, so Tab goes from view to view; each is also in the menus."""
+            box = Gtk.Box(spacing=4)
+            box.set_margin_start(6)
+            for label, callback in items:
+                button = Gtk.Button(label=label, can_focus=False)
+                button.connect("clicked",
+                               lambda w, func=callback: self.run_action(func))
+                box.pack_start(button, False, False, 0)
+            return box
+
+        def make_menu(self, title, items):
+            top = Gtk.MenuItem.new_with_mnemonic(title)
+            menu = Gtk.Menu()
+            for label, callback, key, accel in items:
+                if label is None:
+                    menu.append(Gtk.SeparatorMenuItem())
+                    continue
+                item = Gtk.MenuItem.new_with_mnemonic(label)
+                item.connect("activate",
+                             lambda w, func=callback: GLib.idle_add(
+                                 self.run_action, func))
+                if key:
+                    code, mods = Gtk.accelerator_parse(key)
+                    group = accel if accel is not None else self._display_accel
+                    item.add_accelerator("activate", group, code, mods,
+                                         Gtk.AccelFlags.VISIBLE)
+                menu.append(item)
+            top.set_submenu(menu)
+            return top
+
+        def run_action(self, func):
+            try:
+                func()
+            except Exception as exc:
+                self.log_add("Something went wrong: %s" % exc)
+            return False
+
+        def simple_popup(self, items, widget, event):
+            menu = Gtk.Menu()
+            for label, callback in items:
+                if label is None:
+                    menu.append(Gtk.SeparatorMenuItem())
+                    continue
+                item = Gtk.MenuItem.new_with_mnemonic(label)
+                item.connect("activate",
+                             lambda w, func=callback: GLib.idle_add(
+                                 self.run_action, func))
+                menu.append(item)
+            menu.show_all()
+            menu.popup_at_pointer(event)
+
+        def row(self, text, depth=0):
+            item = Gtk.ListBoxRow()
+            label = Gtk.Label(xalign=0)
+            label.set_margin_start(6 + depth * 24)
+            label.set_text(text)
+            item.add(label)
+            item.label = label
+            return item
+
+        def set_row(self, item, text):
+            item.label.set_text(text)
+
+        # ---------- the log and speech ----------
+        def log_add(self, text, speak=True):
+            """Add a line to the log, and have the screen reader say it."""
+            buf = self.log.get_buffer()
+            if buf.get_char_count():
+                buf.insert(buf.get_end_iter(), "\n")
+            buf.insert(buf.get_end_iter(), text)
+            if not self.log.has_focus():     # don't move a reader's cursor
+                buf.place_cursor(buf.get_end_iter())
+                self.log.scroll_to_mark(buf.get_insert(), 0, False, 0, 0)
+            if self.session_log:
+                try:
+                    with open(self.session_log, "a",
+                              encoding="utf-8") as handle:
+                        handle.write("%s %s\n" % (time.strftime("%H:%M:%S"),
+                                                 text))
+                except OSError:
+                    self.session_log = None
+            if speak and self.prefs.get("speak", True):
+                self.speak(text)
+
+        def speak(self, text):
+            # Like the rest of Sona: an announcement, which the screen reader
+            # speaks; spd-say only where none can be sent.
+            log = os.environ.get("SONA_SAY_LOG")
+            if log:     # for tests: what would have been said
+                with open(log, "a", encoding="utf-8") as handle:
+                    handle.write(text + "\n")
+            if self.announce_ok:
+                try:
+                    self.get_accessible().emit("announcement", text)
+                    return
+                except Exception:
+                    pass
+            try:
+                subprocess.Popen(["spd-say", "-P", "message", "--", text],
+                                 stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+            except OSError:
+                pass
+
+        def play_sound(self):
+            if not self.prefs.get("sounds", True):
+                return
+            for command in SOUNDS:
+                if shutil.which(command[0]):
+                    start(command)
+                    return
+
+        def show_line(self, text):
+            """One line from the client, on the main thread."""
+            self.log_add(text)
+            self.update_status()
+            if text.startswith("Private message from "):
+                self.play_sound()
+
+        def _membership(self):
+            """The channels or people changed; redraw the list."""
+            self.refresh_tree()
+            self.update_status()
+            return False
+
+        def clear_log(self):
+            self.log.get_buffer().set_text("")
+            self.speak("Log cleared.")
+
+        # ---------- status and sending ----------
+        def status_text(self):
+            client = self.client
+            if not client.connected():
+                return "Not connected."
+            who = "Connected to %s as %s" % (self.server_name or client.host
+                                             or "the server", client.nick)
+            if client.current is None:
+                return who + ", talking nowhere."
+            if is_channel_name(client.current):
+                return who + ", talking in %s." % client.current
+            return who + ", private messages with %s." % client.current
+
+        def update_status(self):
+            self.status_label.set_text(self.status_text())
+            current = self.client.current
+            if current is None:
+                label, name = "_Message:", "Message"
+            elif is_channel_name(current):
+                label = "Message to %s:" % current
+                name = "Message to %s" % current
+            else:
+                label = "Private message to %s:" % current
+                name = "Private message to %s" % current
+            self.to_label.set_text_with_mnemonic(label)
+            self.entry.get_accessible().set_name(name)
+
+        def where_am_i(self):
+            self.speak(self.status_text())
+
+        def send_message(self):
+            text = self.entry.get_text().strip()
+            if not text:
+                return
+            self.entry.set_text("")
+            self.run_line(text)
+
+        def on_entry_key(self, widget, event):
+            if Gdk.keyval_name(event.keyval) == "Escape":
+                self.write_to_channel()
+                return True
+            return False
+
+        def run_line(self, text):
+            worker = threading.Thread(target=self._run_line, args=(text,),
+                                      daemon=True)
+            worker.start()
+
+        def _run_line(self, text):
+            try:
+                keep_going = handle_user_line(self.client, text)
+            except Exception as exc:
+                self.client.out.say("Something went wrong: %s" % exc)
+                return
+            GLib.idle_add(self.update_status)
+            if not keep_going:
+                GLib.idle_add(self.quit_window)
+
+        # ---------- servers ----------
+        def reload_servers(self):
+            try:
+                self.servers = load_servers()
+            except ServerFileError as exc:
+                self.servers = {}
+                self.servers_error = str(exc)
+
+        def refresh_servers(self, select=None):
+            box = self.server_list
+            target = select if select is not None else self.selected_server()
+            for child in box.get_children():
+                box.remove(child)
+            for name in sorted(self.servers):
+                state = ""
+                if (name == self.server_name and self.client.connected()):
+                    state = "connected"
+                item = self.row(server_text(self.servers[name], state))
+                item.server_name = name
+                box.add(item)
+            box.show_all()
+            for child in box.get_children():
+                if child.server_name == target:
+                    box.select_row(child)
+                    break
+
+        def selected_server(self):
+            row = self.server_list.get_selected_row()
+            return row.server_name if row is not None else None
+
+        def need_server(self):
+            name = self.selected_server()
+            if name is None:
+                self.speak("Choose a server first.")
+            return name
+
+        def toggle_connect(self):
+            name = self.need_server()
+            if name is None:
+                return
+            if self.client.connected() and name == self.server_name:
+                self.disconnect()
+            else:
+                self.connect_server(name)
+
+        def connect_selected(self):
+            name = self.need_server()
+            if name is not None:
+                self.connect_server(name)
+
+        def connect_server(self, name):
+            item = self.servers[name]
+            nick = self.start_nick or self.prefs["nick"] or default_nick()
+            if self.client.connected():
+                self.client.disconnect("Changing server")
+                self._close_session_log()
+            self.server_name = name
+            self.client.nick = nick
+            self.client.realname = self.prefs["realname"] or "Sona user"
+            self.client.server_password = item["password"] or None
+            self.client.pending_joins = []
+            for room in item["channels"].split():
+                fixed = _fix_channel(room)
+                if fixed not in self.client.pending_joins:
+                    self.client.pending_joins.append(fixed)
+            if self.start_channel:
+                fixed = _fix_channel(self.start_channel)
+                if fixed not in self.client.pending_joins:
+                    self.client.pending_joins.append(fixed)
+            self.start_nick = ""
+            self.start_channel = ""
+            self.prefs["last_server"] = name
+            save_prefs(self.prefs)
+            if self.prefs.get("session_logs"):
+                self._open_session_log(name)
+            port = item["port"] or (6697 if item["tls"] else 6667)
+            worker = threading.Thread(target=self.client.connect,
+                                      args=(item["address"], port, item["tls"]),
+                                      daemon=True)
+            worker.start()
+            self.refresh_servers(select=name)
+
+        def disconnect(self):
+            if not self.client.connected():
+                self.speak("Not connected.")
+                return
+            name = self.server_name or "the server"
+            self.client.disconnect(self.prefs["quit_message"] or "Leaving")
+            self._close_session_log()
+            self.server_name = ""
+            self.client.channels = []
+            self.client.current = None
+            self.client.roster = {}
+            self.client.topics = {}
+            self.client.pending_joins = []
+            self.log_add("Disconnected from %s." % name, speak=False)
+            self.refresh_servers()
+            self.refresh_tree()
+            self.update_status()
+
+        def _open_session_log(self, name):
+            self._close_session_log()
+            safe = "".join(c if c.isalnum() or c in "-_." else "_"
+                           for c in name)
+            stamp = datetime.datetime.now().strftime("%Y-%m-%d-%H%M%S")
+            path = os.path.join(LOG_DIR, "%s-%s.txt" % (safe, stamp))
+            try:
+                os.makedirs(LOG_DIR, exist_ok=True)
+                with open(path, "a", encoding="utf-8"):
+                    pass
+            except OSError:
+                self.log_add("Session logs could not be written.",
+                             speak=False)
+                return
+            self.session_log = path
+
+        def _close_session_log(self):
+            self.session_log = None
+
+        def server_dialog(self, title, item=None):
+            item = dict(item or {"name": "", "address": "", "port": 6697,
+                                 "password": "", "channels": "", "tls": True})
+            dialog = Gtk.Dialog(title=title, transient_for=self, modal=True)
+            dialog.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+            dialog.add_button("_Save", Gtk.ResponseType.OK)
+            dialog.set_default_response(Gtk.ResponseType.OK)
+            grid = Gtk.Grid(column_spacing=8, row_spacing=6)
+            for side in ("start", "end", "top"):
+                getattr(grid, "set_margin_%s" % side)(10)
+            fields = [
+                ("name", "_Name in your list:", item["name"], False),
+                ("address", "_Address (example.com, or with :port):",
+                 item["address"], False),
+                ("port", "_Port:", str(item["port"]), False),
+                ("channels", "_Channels to join, with spaces between:",
+                 item["channels"], False),
+                ("password", "Server pass_word (if it has one):",
+                 item["password"], True),
+            ]
+            entries = {}
+            for number, (key, label, value, secret) in enumerate(fields):
+                lab = Gtk.Label.new_with_mnemonic(label)
+                lab.set_xalign(0)
+                entry = Gtk.Entry()
+                entry.set_text(value)
+                entry.set_activates_default(True)
+                entry.set_hexpand(True)
+                if secret:
+                    entry.set_visibility(False)
+                lab.set_mnemonic_widget(entry)
+                entry.get_accessible().set_name(label.replace("_", "")
+                                                .rstrip(":"))
+                grid.attach(lab, 0, number, 1, 1)
+                grid.attach(entry, 1, number, 1, 1)
+                entries[key] = entry
+            show = Gtk.CheckButton.new_with_mnemonic("Sh_ow the password")
+            show.connect("toggled", lambda w:
+                         entries["password"].set_visibility(w.get_active()))
+            grid.attach(show, 1, len(fields), 1, 1)
+            tls = Gtk.CheckButton.new_with_mnemonic(
+                "Use sa_fe TLS (off only for a server without it)")
+            tls.set_active(item["tls"])
+            grid.attach(tls, 1, len(fields) + 1, 1, 1)
+            note = Gtk.Label(xalign=0)
+            note.set_line_wrap(True)
+            note.set_text("IRC with TLS is normally port 6697, "
+                          "without it 6667.")
+            grid.attach(note, 0, len(fields) + 2, 2, 1)
+            dialog.get_content_area().pack_start(grid, True, True, 0)
+            dialog.show_all()
+            entries["name" if not item["name"] else "address"].grab_focus()
+            while True:
+                if dialog.run() != Gtk.ResponseType.OK:
+                    dialog.destroy()
+                    return None
+                found = {key: entry.get_text().strip()
+                         for key, entry in entries.items()}
+                found["password"] = entries["password"].get_text()
+                parsed = parse_address(found["address"])
+                problem = None
+                if not parsed:
+                    problem, focus = ("An address is needed, without spaces.",
+                                      "address")
+                else:
+                    host, port = parsed
+                    if port is None:
+                        port = found["port"]
+                        if not port.isdigit() or not 1 <= int(port) <= 65535:
+                            problem, focus = ("The port is a number from 1 "
+                                              "to 65535.", "port")
+                    name = found["name"] or host
+                    if not problem and any(c in name + found["password"]
+                                           + found["channels"] for c in "\r\n"):
+                        problem, focus = ("Line breaks cannot be saved.",
+                                          "name")
+                    if (not problem and name != item["name"]
+                            and name in self.servers):
+                        problem, focus = ("There is already a server named "
+                                          "%s." % name, "name")
+                if problem:
+                    self.speak(problem)
+                    entries[focus].grab_focus()
+                    continue
+                dialog.destroy()
+                return {"name": name, "address": host, "port": int(port),
+                        "password": found["password"],
+                        "channels": " ".join(found["channels"].split()),
+                        "tls": tls.get_active()}
+
+        def write_servers(self, servers):
+            try:
+                save_servers(servers)
+            except (OSError, ValueError) as exc:
+                self.message("The server list could not be saved: %s" % exc)
+                return False
+            self.servers_error = None
+            return True
+
+        def add_server(self):
+            found = self.server_dialog("Add a Server")
+            if found is None:
+                return
+            servers = dict(self.servers)
+            servers[found["name"]] = found
+            if not self.write_servers(servers):
+                return
+            self.servers = servers
+            self.refresh_servers(select=found["name"])
+            self.log_add("%s is added to your servers." % found["name"],
+                         speak=False)
+
+        def edit_server(self):
+            name = self.need_server()
+            if name is None:
+                return
+            found = self.server_dialog("Change Server", self.servers[name])
+            if found is None:
+                return
+            servers = dict(self.servers)
+            del servers[name]
+            servers[found["name"]] = found
+            if not self.write_servers(servers):
+                return
+            self.servers = servers
+            if name == self.server_name:
+                self.server_name = found["name"]
+            self.refresh_servers(select=found["name"])
+
+        def remove_server(self):
+            name = self.need_server()
+            if name is None:
+                return
+            if not self.confirm("Remove %s from your servers?" % name):
+                return
+            if name == self.server_name and self.client.connected():
+                self.disconnect()
+            servers = dict(self.servers)
+            del servers[name]
+            if not self.write_servers(servers):
+                return
+            self.servers = servers
+            self.refresh_servers()
+            self.log_add("%s is removed from your servers." % name,
+                         speak=False)
+
+        # ---------- channels and people ----------
+        def person_text(self, token):
+            nick = Client.bare_nick(token)
+            if token[:1] in ROLE_WORDS:
+                return "%s, %s" % (nick, ROLE_WORDS[token[:1]])
+            return nick
+
+        def refresh_tree(self):
+            box = self.tree_list
+            old = box.get_selected_row()
+            old_key = old.key if old is not None else None
+            old_index = old.get_index() if old is not None else 0
+            for child in box.get_children():
+                box.remove(child)
+            client = self.client
+            for channel in client.channels:
+                entry = client.roster.get(channel.lower())
+                if entry is None:
+                    text = channel
+                else:
+                    count = len(entry["nicks"])
+                    text = "%s, %d %s" % (channel, count,
+                                          "person" if count == 1 else "people")
+                if channel == client.current:
+                    text += ", talking here"
+                item = self.row(text)
+                item.key = ("channel", channel.lower())
+                item.is_channel = True
+                item.target = channel
+                box.add(item)
+            if (client.current is not None
+                    and is_channel_name(client.current)):
+                entry = client.roster.get(client.current.lower())
+                if entry is not None:
+                    for token in sorted(entry["nicks"],
+                                        key=lambda t: Client.bare_nick(t).lower()):
+                        item = self.row(self.person_text(token), depth=1)
+                        item.key = ("nick",
+                                    Client.bare_nick(token).lower())
+                        item.is_channel = False
+                        item.target = Client.bare_nick(token)
+                        box.add(item)
+            box.show_all()
+            children = box.get_children()
+            for child in children:
+                if child.key == old_key:
+                    box.select_row(child)
+                    break
+            else:
+                if children:
+                    box.select_row(children[min(old_index, len(children) - 1)])
+
+        def selected_item(self):
+            return self.tree_list.get_selected_row()
+
+        def tree_enter(self):
+            row = self.selected_item()
+            if row is None:
+                self.speak("Join a channel first.")
+                return
+            if row.is_channel:
+                self.client.current = row.target
+                self.log_add("Now talking in %s." % row.target)
+            else:
+                if not self.client.connected():
+                    self.speak("You are not connected.")
+                    return
+                self.client.current = row.target
+                self.log_add("Now writing private messages to %s. "
+                             "Escape writes to the channel again."
+                             % row.target)
+            self.update_status()
+
+        def write_to_channel(self):
+            client = self.client
+            if client.current is not None and not is_channel_name(client.current):
+                if client.channels:
+                    client.current = client.channels[-1]
+                    self.log_add("Now talking in %s again." % client.current)
+                    self.update_status()
+                    return
+                client.current = None
+                self.update_status()
+            self.speak(self.status_text())
+
+        def join_channel(self):
+            room = self.ask_text("Join a Channel",
+                                 "Channel to _join, such as #sona:")
+            if room is None:
+                return
+            room = room.strip()
+            if not room:
+                self.speak("Give a channel first.")
+                return
+            self.run_line("/join %s" % room)
+
+        def leave_channel(self):
+            client = self.client
+            if client.current is not None and is_channel_name(client.current):
+                self.run_line("/part %s" % client.current)
+            elif client.channels:
+                self.run_line("/part %s" % client.channels[-1])
+            else:
+                self.speak("You are in no channel.")
+
+        def show_people(self):
+            current = self.client.current
+            if current is None or not is_channel_name(current):
+                self.speak("Talk in a channel first.")
+                return
+            self.run_line("/names %s" % current)
+
+        def show_topic(self):
+            current = self.client.current
+            if current is None or not is_channel_name(current):
+                self.speak("Talk in a channel first.")
+                return
+            known = self.client.topics.get(current.lower())
+            value = known[1] if known else ""
+            text = self.ask_text("Channel Topic",
+                                 "_Topic of %s:" % current, value)
+            if text is None:
+                return
+            if text.strip() == value:
+                self.run_line("/topic %s" % current)
+            else:
+                self.run_line("/topic %s %s" % (current, text.strip()))
+
+        def show_whois(self):
+            name = None
+            row = self.selected_item()
+            if row is not None and not row.is_channel:
+                name = row.target
+            elif (self.client.current is not None
+                    and not is_channel_name(self.client.current)):
+                name = self.client.current
+            if name is None:
+                self.speak("Choose a person first.")
+                return
+            self.run_line("/whois %s" % name)
+
+        # ---------- settings ----------
+        def show_settings(self):
+            dialog = Gtk.Dialog(title="sona-irc Settings", transient_for=self,
+                                modal=True)
+            dialog.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+            dialog.add_button("_Save", Gtk.ResponseType.OK)
+            dialog.set_default_response(Gtk.ResponseType.OK)
+            grid = Gtk.Grid(column_spacing=8, row_spacing=6)
+            for side in ("start", "end", "top"):
+                getattr(grid, "set_margin_%s" % side)(10)
+
+            def add(number, label, value):
+                lab = Gtk.Label.new_with_mnemonic(label)
+                lab.set_xalign(0)
+                entry = Gtk.Entry()
+                entry.set_text(value)
+                entry.set_activates_default(True)
+                entry.set_hexpand(True)
+                lab.set_mnemonic_widget(entry)
+                entry.get_accessible().set_name(label.replace("_", "")
+                                                .rstrip(":"))
+                grid.attach(lab, 0, number, 1, 1)
+                grid.attach(entry, 1, number, 1, 1)
+                return entry
+
+            def check(number, label, active):
+                button = Gtk.CheckButton.new_with_mnemonic(label)
+                button.set_active(active)
+                grid.attach(button, 0, number, 2, 1)
+                return button
+
+            nick = add(0, "_Nick:", self.prefs["nick"])
+            realname = add(1, "_Real name, shown for /whois:",
+                           self.prefs["realname"])
+            quit_message = add(2, "_Quit message:", self.prefs["quit_message"])
+            speak = check(3, "_Speak new lines in the log",
+                          self.prefs["speak"])
+            sounds = check(4, "Play a _sound for private messages",
+                           self.prefs["sounds"])
+            logs = check(5, "Save _session logs", self.prefs["session_logs"])
+            auto = check(6, "Connect _automatically to the last server",
+                         self.prefs["auto_connect"])
+            dialog.get_content_area().pack_start(grid, True, True, 0)
+            dialog.show_all()
+            if dialog.run() != Gtk.ResponseType.OK:
+                dialog.destroy()
+                return
+            values = (nick.get_text().strip(), realname.get_text().strip(),
+                      quit_message.get_text().strip(), speak.get_active(),
+                      sounds.get_active(), logs.get_active(), auto.get_active())
+            dialog.destroy()
+            (new_nick, new_real, new_quit, new_speak, new_sounds,
+             new_logs, new_auto) = values
+            old_nick = self.prefs["nick"]
+            self.prefs["nick"] = new_nick
+            self.prefs["realname"] = new_real or "Sona user"
+            self.prefs["quit_message"] = new_quit or "Leaving"
+            self.prefs["speak"] = new_speak
+            self.prefs["sounds"] = new_sounds
+            self.prefs["session_logs"] = new_logs
+            self.prefs["auto_connect"] = new_auto
+            save_prefs(self.prefs)
+            if new_logs and not self.session_log and self.client.connected():
+                self._open_session_log(self.server_name or "server")
+            if not new_logs:
+                self._close_session_log()
+            if new_nick and new_nick != old_nick:
+                if self.client.connected():
+                    self.run_line("/nick %s" % new_nick)
+                else:
+                    self.client.nick = new_nick
+            self.client.realname = self.prefs["realname"]
+            self.speak("Settings saved.")
+
+        # ---------- small dialogs ----------
+        def message(self, text, secondary=None):
+            dialog = Gtk.MessageDialog(transient_for=self, modal=True,
+                                       message_type=Gtk.MessageType.INFO,
+                                       buttons=Gtk.ButtonsType.CLOSE,
+                                       text=text)
+            if secondary:
+                dialog.format_secondary_text(secondary)
+            dialog.run()
+            dialog.destroy()
+
+        def confirm(self, text):
+            dialog = Gtk.MessageDialog(transient_for=self, modal=True,
+                                       message_type=Gtk.MessageType.QUESTION,
+                                       buttons=Gtk.ButtonsType.YES_NO,
+                                       text=text)
+            answer = dialog.run()
+            dialog.destroy()
+            return answer == Gtk.ResponseType.YES
+
+        def ask_text(self, title, label, value=""):
+            dialog = Gtk.Dialog(title=title, transient_for=self, modal=True)
+            dialog.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+            dialog.add_button("_OK", Gtk.ResponseType.OK)
+            dialog.set_default_response(Gtk.ResponseType.OK)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            for side in ("start", "end", "top"):
+                getattr(box, "set_margin_%s" % side)(10)
+            lab = Gtk.Label.new_with_mnemonic(label)
+            lab.set_xalign(0)
+            entry = Gtk.Entry()
+            entry.set_text(value)
+            entry.set_activates_default(True)
+            lab.set_mnemonic_widget(entry)
+            entry.get_accessible().set_name(label.replace("_", "")
+                                            .rstrip(":"))
+            box.pack_start(lab, False, False, 0)
+            box.pack_start(entry, False, False, 0)
+            dialog.get_content_area().pack_start(box, True, True, 0)
+            dialog.show_all()
+            entry.grab_focus()
+            answer = dialog.run()
+            text = entry.get_text()
+            dialog.destroy()
+            return text if answer == Gtk.ResponseType.OK else None
+
+        def show_text(self, title, text):
+            dialog = Gtk.Dialog(title=title, transient_for=self, modal=True)
+            dialog.add_button("_Close", Gtk.ResponseType.CLOSE)
+            dialog.set_default_response(Gtk.ResponseType.CLOSE)
+            view = Gtk.TextView()
+            view.set_editable(False)
+            view.set_wrap_mode(Gtk.WrapMode.WORD)
+            view.get_buffer().set_text(text)
+            view.get_accessible().set_name(title)
+            scrolled = Gtk.ScrolledWindow()
+            scrolled.set_min_content_width(560)
+            scrolled.set_min_content_height(400)
+            scrolled.add(view)
+            box = dialog.get_content_area()
+            box.set_border_width(8)
+            box.pack_start(scrolled, True, True, 0)
+            dialog.show_all()
+            dialog.run()
+            dialog.destroy()
+
+        # ---------- the log menu ----------
+        def save_log(self):
+            dialog = Gtk.FileChooserDialog(title="Save the Log",
+                                           transient_for=self,
+                                           action=Gtk.FileChooserAction.SAVE)
+            dialog.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+            dialog.add_button("_Save", Gtk.ResponseType.OK)
+            dialog.set_do_overwrite_confirmation(True)
+            dialog.set_current_name("sona-irc-log.txt")
+            if dialog.run() == Gtk.ResponseType.OK:
+                path = dialog.get_filename()
+                dialog.destroy()
+                buf = self.log.get_buffer()
+                text = buf.get_text(buf.get_start_iter(),
+                                    buf.get_end_iter(), True)
+                try:
+                    with open(path, "w", encoding="utf-8") as handle:
+                        handle.write(text)
+                    self.speak("Log saved.")
+                except OSError:
+                    self.message("The log could not be saved.")
+            else:
+                dialog.destroy()
+
+        def toggle_session_logs(self):
+            self.prefs["session_logs"] = not self.prefs.get("session_logs")
+            save_prefs(self.prefs)
+            if self.prefs["session_logs"]:
+                if self.client.connected():
+                    self._open_session_log(self.server_name or "server")
+                self.speak("Session logs on.")
+            else:
+                self._close_session_log()
+                self.speak("Session logs off.")
+
+        def open_logs_folder(self):
+            try:
+                os.makedirs(LOG_DIR, exist_ok=True)
+            except OSError:
+                self.message("The logs folder could not be made.")
+                return
+            if shutil.which("xdg-open"):
+                start(["xdg-open", LOG_DIR])
+            else:
+                self.message("The logs are in %s." % LOG_DIR)
+
+        # ---------- help ----------
+        def show_help(self):
+            self.show_text("sona-irc keyboard help", HELP_TEXT)
+
+        def show_commands(self):
+            self.show_text("sona-irc IRC commands", COMMAND_HELP)
+
+        def show_about(self):
+            self.message("sona-irc %s" % __version__, ABOUT_TEXT)
+
+        # ---------- popups and the mouse ----------
+        def server_menu(self, event):
+            self.simple_popup([
+                ("_Connect or Disconnect", self.toggle_connect),
+                ("_Disconnect", self.disconnect),
+                (None, None),
+                ("_Add a Server", self.add_server),
+                ("C_hange Server", self.edit_server),
+                ("_Remove Server", self.remove_server),
+            ], self.server_list, event)
+
+        def tree_menu(self, event):
+            self.simple_popup([
+                ("_Talk Here, or Private Messages", self.tree_enter),
+                ("_Write to the Channel Again", self.write_to_channel),
+                (None, None),
+                ("_Join a Channel...", self.join_channel),
+                ("_Leave Channel", self.leave_channel),
+                (None, None),
+                ("_People", self.show_people),
+                ("_Topic...", self.show_topic),
+                ("_Who Is...", self.show_whois),
+            ], self.tree_list, event)
+
+        def on_click(self, box, event, menu):
+            if event.type == Gdk.EventType.BUTTON_PRESS and event.button == 3:
+                row = box.get_row_at_y(int(event.y))
+                if row:
+                    box.select_row(row)
+                    row.grab_focus()
+                    menu(event)
+                return True
+            if event.type == Gdk.EventType._2BUTTON_PRESS and event.button == 1:
+                if box is self.server_list:
+                    self.toggle_connect()
+                else:
+                    self.tree_enter()
+                return True
+            return False
+
+        def on_held(self, gesture, x, y, box, menu):
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+            row = box.get_row_at_y(int(y))
+            if row:
+                box.select_row(row)
+                row.grab_focus()
+                menu(None)
+
+        # ---------- keys ----------
+        def focus_view(self, view):
+            if isinstance(view, Gtk.ListBox):
+                row = view.get_selected_row() or view.get_row_at_index(0)
+                (row or view).grab_focus()
+            else:
+                view.grab_focus()
+
+        def on_window_key(self, widget, event):
+            key = Gdk.keyval_name(event.keyval)
+            if key in ("Tab", "ISO_Left_Tab", "KP_Tab") and not event.state & (
+                    Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK):
+                focus = self.get_focus()
+                for pos, view in enumerate(self.views):
+                    if focus is not None and (focus is view
+                                              or focus.is_ancestor(view)):
+                        back = (key == "ISO_Left_Tab"
+                                or event.state & Gdk.ModifierType.SHIFT_MASK)
+                        self.focus_view(
+                            self.views[(pos + (-1 if back else 1))
+                                       % len(self.views)])
+                        return True
+                return False
+            if key == "Escape" and self.log.has_focus():
+                if self.client.connected():
+                    row = self.tree_list.get_selected_row()
+                else:
+                    row = self.server_list.get_selected_row()
+                if row:
+                    row.grab_focus()
+                return True
+            return False
+
+        def on_servers_key(self, widget, event):
+            mods = event.state & (Gdk.ModifierType.CONTROL_MASK
+                                  | Gdk.ModifierType.MOD1_MASK
+                                  | Gdk.ModifierType.SHIFT_MASK)
+            key = Gdk.keyval_name(event.keyval)
+            if mods:
+                return False
+            if key in ("Return", "KP_Enter", "space"):
+                self.toggle_connect()
+            elif key == "F2":
+                self.edit_server()
+            elif key in ("Delete", "KP_Delete"):
+                self.remove_server()
+            elif key in ("Insert", "KP_Insert"):
+                self.add_server()
+            else:
+                return False
+            return True
+
+        def on_tree_key(self, widget, event):
+            if event.state & (Gdk.ModifierType.CONTROL_MASK
+                              | Gdk.ModifierType.MOD1_MASK
+                              | Gdk.ModifierType.SHIFT_MASK):
+                return False
+            key = Gdk.keyval_name(event.keyval)
+            if key in ("Return", "KP_Enter"):
+                self.tree_enter()
+            else:
+                return False
+            return True
+
+        # ---------- closing ----------
+        def quit_window(self):
+            if self.quitting:
+                return False
+            self.quitting = True
+            try:
+                self.client.quit(self.prefs["quit_message"] or "Leaving")
+            finally:
+                self._close_session_log()
+                self.destroy()
+            return False
+
+        def on_delete(self, *args):
+            self.quit_window()
+            return False
+
+    class IrcApp(Gtk.Application):
+        def __init__(self):
+            # One window only: starting it again brings the window forward,
+            # and gives it the new command line's options.
+            super().__init__(application_id="org.sona.SonaIrc",
+                             flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+            self.window = None
+
+        def do_activate(self):
+            if self.window is None:
+                self.window = IrcWindow(self)
+                self.window.show_all()
+            self.window.present()
+
+        def do_command_line(self, command_line):
+            try:
+                options = parse_options(command_line.get_arguments()[1:])
+            except ValueError as exc:
+                command_line.printerr("sona-irc: %s\n" % exc)
+                return 2
+            if options.get("command") and not options.get("server"):
+                # For a script: the open window runs the line, and no
+                # window is opened for it.
+                if self.window is None:
+                    command_line.printerr("sona-irc: sona-irc is not open\n")
+                    return 1
+                self.window.remote_command(options)
+                return 0
+            self.activate()
+            if options.get("server"):
+                self.window.open_server(options)
+            return 0
+
+    app = IrcApp()
+    return app.run(sys.argv)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
-
-
-
-
+    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        sys.exit(0)
+    try:
+        _options = parse_options(sys.argv[1:])
+    except ValueError as _exc:
+        print("sona-irc: %s. sona-irc --help says how to use it." % _exc,
+              file=sys.stderr)
+        sys.exit(2)
+    if _options.get("self_test"):
+        sys.exit(0 if run_self_test() else 1)
+    sys.exit(run_gui())

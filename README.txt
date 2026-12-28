@@ -1,18 +1,19 @@
-sona-irc: a small IRC client for Sona Linux
+sona-irc: IRC in a window made for screen readers
 
-sona-irc lets you chat on IRC servers from the console.
-It prints one plain line per chat event, with no colors and no
-screen tricks, so Fenrir and other screen readers can read it all.
+sona-irc is based on Sona Chat's window, without the voice: no
+microphone, no speakers, no sound settings. Just IRC text chat: the
+servers you saved, your channels and people, a log that is also spoken,
+and a message box. Tab moves from view to view, Enter connects, F1
+explains the keys, and every action is in the menus.
 
 What is here
 
 sona-irc
-  The console program. Needs only Python 3, nothing else to install.
-sona-irc-gui
-  A window for the same chat. Needs GTK 3 and python3-gi.
-  New chat is spoken through your screen reader.
-HELP.txt
-  The help file. Both programs show it for /help and --help.
+  The program. Needs GTK 3 and python3-gi.
+flake.nix
+  Pins nixpkgs so nix build works anywhere.
+sona-irc.desktop
+  The desktop entry, so it shows in your programs.
 README.txt
   This file.
 README.md
@@ -24,35 +25,43 @@ package.nix
 
 Running it
 
-  python3 sona-irc YOURNAME chat.example.com "#room"
+  sona-irc
 
-Or make it runnable and put it on your PATH:
+Or from this folder:
 
-  chmod +x sona-irc
+  python3 sona-irc
 
-Then:
+Add a server with Insert, press Enter on it to connect, and join a
+channel from the Channels menu. Your nick and other settings are in the
+Settings menu. From a script:
 
-  sona-irc YOURNAME chat.example.com "#room"
+  sona-irc --server chat.example.com --nick Anna --channel "#sona"
+  sona-irc --command "/join #sona"
 
-Type /help inside for all commands, or read HELP.txt.
+Building it
 
-The window instead:
+  nix build
+  ./result/bin/sona-irc
 
-  python3 sona-irc-gui YOURNAME chat.example.com "#room"
-
-Or open it empty and press Connect.
+nix run opens it straight away. The first build writes flake.lock,
+which pins nixpkgs.
 
 Checking it
 
-  python3 sona-irc --self-test
+  sona-irc --self-test
 
-This runs built-in checks without connecting anywhere.
+This runs built-in checks without connecting anywhere. It needs no
+display.
 
 Notes
 
-The connection uses safe TLS on port 6697 unless you say --no-tls.
-File sending (DCC) is refused with a plain message: it is not built in.
-There is no address book yet: give your name and server each time.
+Servers are saved in ~/.config/sona-irc/servers.conf, settings in
+~/.config/sona-irc/prefs.json, session logs (when switched on) in
+~/sona-irc-logs/.
+
+The connection uses safe TLS on port 6697 unless you switch TLS off for
+that server. File sending (DCC) is refused with a plain message: it is
+not built in.
 
 License
 

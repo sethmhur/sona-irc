@@ -1,7 +1,8 @@
-# sona-irc: a small IRC client for Sona Linux.
+# sona-irc: IRC in a window made for screen readers.
 #
 # Sona builds it from here: pkgs.callPackage on this file, with no
-# extra arguments. To build it by hand the same way:
+# extra arguments. To build it by hand, use the flake (nix build),
+# or the same way without flakes:
 #   nix-build -E 'with import <nixpkgs> {}; callPackage ./package.nix {}'
 { lib, stdenv, makeWrapper, wrapGAppsHook3, gobject-introspection
 , python3, gtk3, glib, gsettings-desktop-schemas, at-spi2-core
@@ -12,14 +13,13 @@ let
 in
 stdenv.mkDerivation {
   pname = "sona-irc";
-  version = "0.1";
+  version = "0.2";
 
   src = lib.fileset.toSource {
     root = ./.;
     fileset = lib.fileset.unions [
       ./sona-irc
-      ./sona-irc-gui
-      ./HELP.txt
+      ./sona-irc.desktop
       ./README.txt
       ./README.md
       ./LICENSE
@@ -36,19 +36,17 @@ stdenv.mkDerivation {
     python
   ];
 
-  # Both programs stay next to HELP.txt in share/, the way they find it.
-  # Plain wrappers in bin/ call them.
+  # The program lives in share/, with a plain wrapper in bin/.
   installPhase = ''
-    mkdir -p $out/bin $out/share/sona-irc
-    cp sona-irc sona-irc-gui HELP.txt README.txt README.md LICENSE $out/share/sona-irc/
-    chmod +x $out/share/sona-irc/sona-irc $out/share/sona-irc/sona-irc-gui
-    makeWrapper ${python3}/bin/python3 $out/bin/sona-irc \
+    mkdir -p $out/bin $out/share/sona-irc $out/share/applications
+    cp sona-irc README.txt README.md LICENSE $out/share/sona-irc/
+    chmod +x $out/share/sona-irc/sona-irc
+    cp sona-irc.desktop $out/share/applications/
+    makeWrapper ${python}/bin/python3 $out/bin/sona-irc \
       --add-flags "$out/share/sona-irc/sona-irc"
-    makeWrapper ${python}/bin/python3 $out/bin/sona-irc-gui \
-      --add-flags "$out/share/sona-irc/sona-irc-gui"
   '';
 
-  # The GUI wrapper needs Gtk's typelibs and the message sound player.
+  # The wrapper needs Gtk's typelibs and the message sound player.
   # wrapGAppsHook3 adds the rest (schemas, icons, modules).
   preFixup = ''
     gappsWrapperArgs+=(
@@ -61,18 +59,14 @@ stdenv.mkDerivation {
     fi
   '';
 
-  # The programs' own checks. The GUI one also proves Gtk loads,
-  # as it imports gi before it notices the flag.
+  # The program's own checks. --self-test runs without Gtk or a display.
   doInstallCheck = true;
   installCheckPhase = ''
-    # Gtk wants a writable cache; the sandbox home is not writable.
-    export HOME=$TMPDIR XDG_CACHE_HOME=$TMPDIR
     $out/bin/sona-irc --self-test
-    $out/bin/sona-irc-gui --self-test
   '';
 
   meta = with lib; {
-    description = "Small accessible IRC client, console and GTK window";
+    description = "IRC in a window made for screen readers";
     homepage = "https://github.com/sethmhur/sona-irc";
     license = licenses.gpl3Only;
     mainProgram = "sona-irc";

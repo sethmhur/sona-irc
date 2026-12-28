@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=sona-irc
+Comment=IRC in a window made for screen readers
+Exec=sona-irc
+Terminal=false
+StartupNotify=true
+Categories=Network;IRCClient;
