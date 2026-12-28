@@ -65,4 +65,4 @@ not built in.
 
 License
 
-GPL-3.0, the same as other Sona programs.
+AGPL-3.0-only.

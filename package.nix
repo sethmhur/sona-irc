@@ -68,7 +68,7 @@ stdenv.mkDerivation {
   meta = with lib; {
     description = "IRC in a window made for screen readers";
     homepage = "https://github.com/sethmhur/sona-irc";
-    license = licenses.gpl3Only;
+    license = licenses.agpl3Only;
     mainProgram = "sona-irc";
     platforms = platforms.linux;
   };
