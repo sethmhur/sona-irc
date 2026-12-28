@@ -60,4 +60,4 @@ not built in.
 
 ## License
 
-GPL-3.0, the same as other Sona programs. See `LICENSE`.
+AGPL-3.0-only. See `LICENSE`.
