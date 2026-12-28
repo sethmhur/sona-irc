@@ -613,6 +613,11 @@ class Client:
     def _is_me(self, name):
         return name.lower() == self.nick.lower()
 
+    def _is_current(self, channel):
+        """True when the channel is the place you are talking in."""
+        return (self.current is not None
+                and channel.lower() == self.current.lower())
+
     def _on_ping(self, prefix, sender, from_server, params):
         token = params[-1] if params else ""
         self.send_raw("PONG :%s" % token)
@@ -629,7 +634,10 @@ class Client:
             self.current = sender
             self.out.say("Private message from %s: %s" % (sender, text))
         elif is_channel_name(target):
-            self.out.say("%s in %s: %s" % (sender, target, text))
+            if self._is_current(target):
+                self.out.say("%s: %s" % (sender, text))
+            else:
+                self.out.say("%s in %s: %s" % (sender, target, text))
         else:
             self.out.say("%s to %s: %s" % (sender, target, text))
 
@@ -655,7 +663,10 @@ class Client:
         kind, rest = ctcp
         if kind == "ACTION":
             if is_channel_name(target):
-                self.out.say("%s %s in %s." % (sender, rest, target))
+                if self._is_current(target):
+                    self.out.say("%s %s." % (sender, rest))
+                else:
+                    self.out.say("%s %s in %s." % (sender, rest, target))
             else:
                 self.out.say("%s privately: %s (an action)" % (sender, rest))
         elif kind == "DCC":
@@ -683,7 +694,10 @@ class Client:
             self._changed()
         else:
             self._roster_add(channel, sender)
-            self.out.say("%s joined %s." % (sender, channel))
+            if self._is_current(channel):
+                self.out.say("%s joined." % sender)
+            else:
+                self.out.say("%s joined %s." % (sender, channel))
             self._changed()
 
     def _leave_channel(self, channel):
@@ -705,7 +719,12 @@ class Client:
             self._changed()
         else:
             self._roster_drop(channel, sender)
-            if reason:
+            if self._is_current(channel):
+                if reason:
+                    self.out.say("%s left: %s" % (sender, reason))
+                else:
+                    self.out.say("%s left." % sender)
+            elif reason:
                 self.out.say("%s left %s: %s" % (sender, channel, reason))
             else:
                 self.out.say("%s left %s." % (sender, channel))
@@ -750,7 +769,13 @@ class Client:
             self._changed()
         else:
             self._roster_drop(channel, target)
-            if reason:
+            if self._is_current(channel):
+                if reason:
+                    self.out.say("%s kicked %s: %s"
+                                 % (sender, target, reason))
+                else:
+                    self.out.say("%s kicked %s." % (sender, target))
+            elif reason:
                 self.out.say("%s kicked %s from %s: %s"
                              % (sender, target, channel, reason))
             else:
@@ -764,7 +789,10 @@ class Client:
         target = params[0]
         modes = " ".join(params[1:])
         if is_channel_name(target):
-            self.out.say("%s set mode %s in %s." % (sender, modes, target))
+            if self._is_current(target):
+                self.out.say("%s set mode %s." % (sender, modes))
+            else:
+                self.out.say("%s set mode %s in %s." % (sender, modes, target))
         elif self._is_me(target):
             self.out.say("Your mode is now %s." % modes)
 
@@ -773,8 +801,11 @@ class Client:
             return
         channel, topic = params[0], strip_formatting(params[1])
         self.topics[channel.lower()] = (channel, topic)
-        self.out.say("%s set the topic of %s to: %s"
-                     % (sender, channel, topic))
+        if self._is_current(channel):
+            self.out.say("%s set the topic to: %s" % (sender, topic))
+        else:
+            self.out.say("%s set the topic of %s to: %s"
+                         % (sender, channel, topic))
 
     def _on_invite(self, prefix, sender, from_server, params):
         if len(params) < 2:
@@ -899,7 +930,7 @@ def say_current(client, text):
         return True
     client.send_privmsg(client.current, text)
     if is_channel_name(client.current):
-        client.out.say("You in %s: %s" % (client.current, text))
+        client.out.say("You: %s" % text)
     else:
         client.out.say("To %s: %s" % (client.current, text))
     return True
@@ -1013,7 +1044,7 @@ def cmd_me(client, arg):
     client.send_raw("PRIVMSG %s :\x01ACTION %s\x01"
                     % (client.current, text[:400]))
     if is_channel_name(client.current):
-        client.out.say("You %s in %s." % (text, client.current))
+        client.out.say("You %s." % text)
     else:
         client.out.say("To %s: %s (an action)" % (client.current, text))
     return True
@@ -1128,6 +1159,14 @@ class _FakeOut:
         pass
 
 
+class _FakeSock:
+    def __init__(self):
+        self.sent = []
+
+    def sendall(self, data):
+        self.sent.append(data)
+
+
 def run_self_test():
     """Check parsing and messages without any network. True when all pass."""
     failures = []
@@ -1197,20 +1236,20 @@ def run_self_test():
           feed(":Test!u@h JOIN #sona"), ["You joined #sona."])
     check("join sets current", client.current, "#sona")
     check("someone parts",
-          feed(":ben!u@h PART #sona :bye"), ["ben left #sona: bye"])
+          feed(":ben!u@h PART #sona :bye"), ["ben left: bye"])
     check("someone quits",
           feed(":ben!u@h QUIT :gone"), ["ben quit: gone"])
     check("someone renames",
           feed(":ben!u@h NICK :robert"), ["ben is now called robert."])
     check("kick",
           feed(":anna!u@h KICK #sona ben :spam"),
-          ["anna kicked ben from #sona: spam"])
+          ["anna kicked ben: spam"])
     check("mode",
           feed(":anna!u@h MODE #sona +o ben"),
-          ["anna set mode +o ben in #sona."])
+          ["anna set mode +o ben."])
     check("topic change",
           feed(":anna!u@h TOPIC #sona :new day"),
-          ["anna set the topic of #sona to: new day"])
+          ["anna set the topic to: new day"])
     check("topic reply",
           feed(":srv 332 Test #sona :the topic"),
           ["Topic of #sona is: the topic"])
@@ -1238,12 +1277,42 @@ def run_self_test():
           feed(":srv 250 Test :mystery"), ["Server: mystery"])
     check("codes stripped in chat",
           feed(":a!u@h PRIVMSG #sona :\x02bold\x034 x"),
-          ["a in #sona: bold x"])
+          ["a: bold x"])
     check("file refused",
           feed(":a!u@h PRIVMSG Test :\x01DCC SEND f 1 2 3\x01"),
           ["a tried to send you a file. sona-irc cannot take files."])
     check("version quiet",
           feed(":a!u@h PRIVMSG Test :\x01VERSION\x01"), [])
+    check("message in current channel",
+          feed(":anna!u@h PRIVMSG #sona :hello again"),
+          ["anna: hello again"])
+    check("message in other channel",
+          feed(":zoe!u@h PRIVMSG #other :hi there"),
+          ["zoe in #other: hi there"])
+    check("action in current channel",
+          feed(":anna!u@h PRIVMSG #sona :\x01ACTION smiles\x01"),
+          ["anna smiles."])
+    check("action in other channel",
+          feed(":zoe!u@h PRIVMSG #other :\x01ACTION waves\x01"),
+          ["zoe waves in #other."])
+    check("join in current channel",
+          feed(":cara!u@h JOIN #sona"), ["cara joined."])
+    check("join in other channel",
+          feed(":cara!u@h JOIN #other"), ["cara joined #other."])
+    check("part in current channel",
+          feed(":cara!u@h PART #sona"), ["cara left."])
+    check("part in other channel",
+          feed(":cara!u@h PART #other :bye"),
+          ["cara left #other: bye"])
+    check("kick in other channel",
+          feed(":anna!u@h KICK #other ben :spam"),
+          ["anna kicked ben from #other: spam"])
+    check("mode in other channel",
+          feed(":anna!u@h MODE #other +o ben"),
+          ["anna set mode +o ben in #other."])
+    check("topic in other channel",
+          feed(":anna!u@h TOPIC #other :new day"),
+          ["anna set the topic of #other to: new day"])
 
     out2 = _FakeOut()
     quiet = Client("Test", "Tester", out2)
@@ -1262,6 +1331,17 @@ def run_self_test():
     handle_user_line(quiet, "/help")
     check("help first line", out2.lines[-len(COMMAND_HELP.splitlines())],
           "IRC commands")
+
+    out4 = _FakeOut()
+    speaker = Client("Test", "Tester", out4)
+    speaker.current = "#sona"
+    speaker.sock = _FakeSock()
+    handle_user_line(speaker, "hello there")
+    check("own channel message", out4.lines[-1], "You: hello there")
+    handle_user_line(speaker, "/me waves")
+    check("own channel action", out4.lines[-1], "You waves.")
+    handle_user_line(speaker, "/msg ben hi you")
+    check("own private message", out4.lines[-1], "To ben: hi you")
 
     out3 = _FakeOut()
     tracked = Client("Test", "Tester", out3)
