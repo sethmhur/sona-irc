@@ -818,7 +818,8 @@ class Client:
             if channel not in self.channels:
                 self.channels.append(channel)
             self.current = channel
-            self.send_raw("NAMES %s" % channel)
+            # No NAMES ask: the server already sends the people list
+            # with every join, and asking again reads it out twice.
             self.out.say("You joined %s." % channel)
             self._changed()
         else:
@@ -1348,6 +1349,12 @@ def run_self_test():
     check("own join",
           feed(":Test!u@h JOIN #sona"), ["You joined #sona."])
     check("join sets current", client.current, "#sona")
+    out7 = _FakeOut()
+    joiner = Client("Test", "Tester", out7)
+    joiner.sock = _FakeSock()
+    joiner.handle_line(":Test!u@h JOIN #sona")
+    check("own join asks no names",
+          [sent for sent in joiner.sock.sent if b"NAMES" in sent], [])
     check("someone parts",
           feed(":ben!u@h PART #sona :bye"), ["ben left: bye"])
     check("someone quits",
