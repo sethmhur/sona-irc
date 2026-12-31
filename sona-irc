@@ -1075,8 +1075,12 @@ def cmd_server(client, arg):
     if not words:
         client.out.say("Give a server: /server HOST [PORT] [tls or notls].")
         return True
-    host = words[0]
-    port = None
+    parsed = parse_address(words[0])
+    if parsed is None:
+        client.out.say("Give a valid server: /server HOST [PORT] "
+                       "[tls or notls].")
+        return True
+    host, port = parsed
     use_tls = True
     for word in words[1:]:
         low = word.lower()
@@ -1085,7 +1089,10 @@ def cmd_server(client, arg):
         elif low == "notls":
             use_tls = False
         elif word.isdigit():
-            port = int(word)
+            port = _checked_port(word)
+            if port is None:
+                client.out.say("The port is a number from 1 to 65535.")
+                return True
     if port is None:
         port = 6697 if use_tls else 6667
     client.connect(host, port, use_tls)
@@ -1490,6 +1497,29 @@ def run_self_test():
     handle_user_line(quiet, "/help")
     check("help first line", out2.lines[-len(COMMAND_HELP.splitlines())],
           "IRC commands")
+
+    out8 = _FakeOut()
+    dialer = Client("Test", "Tester", out8)
+    dialed = []
+    dialer.connect = lambda h, p, t: dialed.append((h, p, t)) or True
+    handle_user_line(dialer, "/server example.com:6667")
+    check("server takes host and port", dialed, [("example.com", 6667, True)])
+    handle_user_line(dialer, "/server example.com 6667 notls")
+    check("server takes split port", dialed[-1],
+          ("example.com", 6667, False))
+    handle_user_line(dialer, "/server example.com")
+    check("server default port", dialed[-1], ("example.com", 6697, True))
+    before = len(dialed)
+    handle_user_line(dialer, "/server example.com:abc")
+    check("server bad address stays put", len(dialed), before)
+    said = out8.lines[-1] if out8.lines else ""
+    check_start("server bad address says so", said,
+                "Give a valid server:")
+    before = len(dialed)
+    handle_user_line(dialer, "/server example.com 99999")
+    check("server bad port stays put", len(dialed), before)
+    check("server bad port says so", out8.lines[-1],
+          "The port is a number from 1 to 65535.")
 
     out4 = _FakeOut()
     speaker = Client("Test", "Tester", out4)
