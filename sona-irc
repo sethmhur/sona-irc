@@ -418,11 +418,11 @@ def parse_options(argv):
     if ("nick" in got or "channel" in got) and "server" not in got:
         raise ValueError("--nick and --channel go with --server")
     if "server" in got:
-        host, _, port = got["server"].rpartition(":")
-        if host and port.isdigit():
-            got["host"], got["port"] = host.strip("[]"), int(port)
-        else:
-            got["host"], got["port"] = got["server"], DEFAULT_PORT
+        parsed = parse_address(got["server"])
+        if parsed is None:
+            raise ValueError("invalid server %s" % got["server"])
+        got["host"], port = parsed
+        got["port"] = port if port is not None else DEFAULT_PORT
     return got
 
 
@@ -1564,6 +1564,14 @@ def run_self_test():
           parse_options(["--server", "example.com"])["port"], 6697)
     check("options equals",
           parse_options(["--server=example.com"])["host"], "example.com")
+    check("options bare ipv6",
+          (parse_options(["--server", "::1"])["host"],
+           parse_options(["--server", "::1"])["port"]),
+          ("::1", 6697))
+    check("options bracket ipv6",
+          (parse_options(["--server", "[::1]:6667"])["host"],
+           parse_options(["--server", "[::1]:6667"])["port"]),
+          ("::1", 6667))
     check("options command",
           parse_options(["--command", "/join #sona"])["command"], "/join #sona")
     check_raises("options unknown", lambda: parse_options(["--bogus"]))
@@ -1573,6 +1581,10 @@ def run_self_test():
                  lambda: parse_options(["--channel", "#sona"]))
     check_raises("options empty value",
                  lambda: parse_options(["--server", "  "]))
+    check_raises("options bad address",
+                 lambda: parse_options(["--server", "example.com:abc"]))
+    check_raises("options port too big",
+                 lambda: parse_options(["--server", "example.com:99999"]))
 
     tmp = tempfile.TemporaryDirectory()
     servers_path = os.path.join(tmp.name, "servers.conf")
