@@ -32,6 +32,7 @@ Usage:
 __version__ = "0.2"
 
 import datetime
+import ipaddress
 import json
 import os
 import re
@@ -185,18 +186,34 @@ def format_address(address, port):
     return "%s:%s" % (address, port)
 
 
+def _checked_port(text):
+    """A port number from 1 to 65535, or None when it is not one."""
+    if not text.isascii() or not text.isdigit():
+        return None
+    port = int(text)
+    return port if 1 <= port <= 65535 else None
+
+
 def parse_address(raw):
     """host, host:port or [ipv6]:port -> (host, port or None), or None."""
     raw = raw.strip()
     if not raw or any(c in raw for c in "\r\n "):
         return None
-    match = re.fullmatch(r"\[([^\]]+)\](?::(\d+))?", raw)
+    match = re.fullmatch(r"\[([^\]]+)\](?::([0-9]+))?", raw)
     if match:
-        return match.group(1), int(match.group(2)) if match.group(2) else None
-    match = re.fullmatch(r"([^:]+):(\d+)", raw)
+        if match.group(2) is None:
+            return match.group(1), None
+        port = _checked_port(match.group(2))
+        return (match.group(1), port) if port is not None else None
+    match = re.fullmatch(r"([^:]+):([0-9]+)", raw)
     if match:
-        return match.group(1), int(match.group(2))
+        port = _checked_port(match.group(2))
+        return (match.group(1), port) if port is not None else None
     if ":" in raw:
+        try:
+            ipaddress.IPv6Address(raw)
+        except ValueError:
+            return None
         return raw, None      # a bare IPv6 address
     return raw, None
 
@@ -261,9 +278,10 @@ def load_servers(path=None):
             elif key in ("address", "host"):
                 current["address"] = value
             elif key == "port":
-                if not value.isdigit() or not 1 <= int(value) <= 65535:
+                port = _checked_port(value)
+                if port is None:
                     raise ServerFileError("line %d: invalid port" % number)
-                current["port"] = int(value)
+                current["port"] = port
             elif key == "password":
                 current["password"] = value
             elif key == "channels":
@@ -401,11 +419,11 @@ def parse_options(argv):
     if ("nick" in got or "channel" in got) and "server" not in got:
         raise ValueError("--nick and --channel go with --server")
     if "server" in got:
-        host, _, port = got["server"].rpartition(":")
-        if host and port.isdigit():
-            got["host"], got["port"] = host.strip("[]"), int(port)
-        else:
-            got["host"], got["port"] = got["server"], DEFAULT_PORT
+        parsed = parse_address(got["server"])
+        if parsed is None:
+            raise ValueError("invalid server %s" % got["server"])
+        got["host"], port = parsed
+        got["port"] = port if port is not None else DEFAULT_PORT
     return got
 
 
@@ -437,6 +455,7 @@ class Client:
         self.auto_retry = False
         self.connect_generation = 0
         self.last_recv = time.monotonic()
+        self._nick_tries = 0
 
     @staticmethod
     def bare_nick(token):
@@ -550,6 +569,7 @@ class Client:
     def _connect_once(self, host, port, use_tls, generation):
         """One try at the server. True when the line is open."""
         self.registered = False
+        self._nick_tries = 0
         self.channels = []
         self.current = None
         self.names_parts = {}
@@ -764,7 +784,8 @@ class Client:
             self._on_ctcp(sender, target, ctcp)
             return
         if self._is_me(target):
-            self.current = sender
+            if self.current is None:
+                self.current = sender
             self.out.say("Private message from %s: %s" % (sender, text))
         elif is_channel_name(target):
             self.out.say("%s: %s" % (sender, text))
@@ -816,7 +837,8 @@ class Client:
             if channel not in self.channels:
                 self.channels.append(channel)
             self.current = channel
-            self.send_raw("NAMES %s" % channel)
+            # No NAMES ask: the server already sends the people list
+            # with every join, and asking again reads it out twice.
             self.out.say("You joined %s." % channel)
             self._changed()
         else:
@@ -966,8 +988,11 @@ class Client:
                 else:
                     self.out.say("Nobody is in %s." % channel)
                 self._changed()
-        elif command == "433":
-            self._on_nick_taken(params)
+        elif command in ("432", "433"):
+            self._on_nick_taken(command, params)
+        elif command in ("002", "003", "004", "005", "250", "251", "252",
+                         "253", "254", "255", "265", "266"):
+            pass  # the connect burst: server stats, not chat
         elif command in ("372", "375", "376"):
             if params:
                 self.out.say("Server: %s" % params[-1])
@@ -984,13 +1009,16 @@ class Client:
             else:
                 self.out.say("Server: %s" % text)
 
-    def _on_nick_taken(self, params):
+    def _on_nick_taken(self, command, params):
         text = params[-1] if params else "Nickname is already in use"
-        if self.registered or not self.connected():
-            self.out.say("Server problem (433): %s "
-                         "Type /nick NEWNAME to try another." % text)
+        if self.registered or not self.connected() or self._nick_tries >= 9:
+            self.out.say("Server problem (%s): %s "
+                         "Type /nick NEWNAME to try another."
+                         % (command, text))
             return
-        self.nick = self.nick + "_"
+        self._nick_tries += 1
+        # Nine characters fit everywhere; longer names are refused.
+        self.nick = (self.nick[:8] + str(self._nick_tries))[:9]
         self.out.say("That name is taken, trying %s." % self.nick)
         self.send_raw("NICK %s" % self.nick)
 
@@ -1051,8 +1079,12 @@ def cmd_server(client, arg):
     if not words:
         client.out.say("Give a server: /server HOST [PORT] [tls or notls].")
         return True
-    host = words[0]
-    port = None
+    parsed = parse_address(words[0])
+    if parsed is None:
+        client.out.say("Give a valid server: /server HOST [PORT] "
+                       "[tls or notls].")
+        return True
+    host, port = parsed
     use_tls = True
     for word in words[1:]:
         low = word.lower()
@@ -1061,7 +1093,10 @@ def cmd_server(client, arg):
         elif low == "notls":
             use_tls = False
         elif word.isdigit():
-            port = int(word)
+            port = _checked_port(word)
+            if port is None:
+                client.out.say("The port is a number from 1 to 65535.")
+                return True
     if port is None:
         port = 6697 if use_tls else 6667
     client.connect(host, port, use_tls)
@@ -1335,6 +1370,10 @@ def run_self_test():
           feed(":ben!u@h PRIVMSG Test :hi you"),
           ["Private message from ben: hi you"])
     check("pm sets current", client.current, "ben")
+    client.current = "#sona"
+    feed(":cara!u@h PRIVMSG Test :are you there")
+    check("pm keeps the channel", client.current, "#sona")
+    client.current = "ben"
     check("action in channel",
           feed(":anna!u@h PRIVMSG #sona :\x01ACTION waves\x01"),
           ["anna waves."])
@@ -1343,6 +1382,12 @@ def run_self_test():
     check("own join",
           feed(":Test!u@h JOIN #sona"), ["You joined #sona."])
     check("join sets current", client.current, "#sona")
+    out7 = _FakeOut()
+    joiner = Client("Test", "Tester", out7)
+    joiner.sock = _FakeSock()
+    joiner.handle_line(":Test!u@h JOIN #sona")
+    check("own join asks no names",
+          [sent for sent in joiner.sock.sent if b"NAMES" in sent], [])
     check("someone parts",
           feed(":ben!u@h PART #sona :bye"), ["ben left: bye"])
     check("someone quits",
@@ -1373,6 +1418,23 @@ def run_self_test():
     check_start("nick taken offline",
                 feed(":srv 433 * Test :Nickname is already in use")[0],
                 "Server problem (433): Nickname is already in use")
+
+    out6 = _FakeOut()
+    racing = Client("sonaprobe", "Tester", out6)
+    racing.sock = _FakeSock()
+    racing.handle_line(":srv 433 * sonaprobe :Nickname is already in use")
+    check("nick collision retries short", racing.nick, "sonaprob1")
+    check("nick collision says so", out6.lines[-1],
+          "That name is taken, trying sonaprob1.")
+    racing.handle_line(":srv 432 * sonaprob1 :Nickname too long")
+    check("bad nick retries too", racing.nick, "sonaprob2")
+    for _ in range(7):
+        racing.handle_line(":srv 433 * sonaprob2 :Nickname is already in use")
+    check("nick retries capped at nine", racing.nick, "sonaprob9")
+    racing.handle_line(":srv 433 * sonaprob9 :Nickname is already in use")
+    check("nick retries give up", racing.nick, "sonaprob9")
+    check_start("nick retries say to pick one", out6.lines[-1],
+                "Server problem (433): Nickname is already in use")
     check("server notice",
           feed(":srv NOTICE * :hello"), ["Server notice: hello"])
     check("user notice",
@@ -1382,7 +1444,21 @@ def run_self_test():
           ["anna invited you to #sona. Type /join #sona to go there."])
     check("ping quiet", feed("PING :abc123"), [])
     check("unknown numeric",
-          feed(":srv 250 Test :mystery"), ["Server: mystery"])
+          feed(":srv 293 Test :mystery"), ["Server: mystery"])
+    check("connect burst stays quiet",
+          feed(":srv 002 Test :Your host is x")
+          + feed(":srv 003 Test :This server was started")
+          + feed(":srv 004 Test x ngircd-28 ab be")
+          + feed(":srv 005 Test CHANTYPES=# :are supported")
+          + feed(":srv 250 Test :Highest connection count: 1")
+          + feed(":srv 251 Test :There are 1 users")
+          + feed(":srv 252 Test 1 :operators online")
+          + feed(":srv 253 Test 1 :unknown connections")
+          + feed(":srv 254 Test 2 :channels formed")
+          + feed(":srv 255 Test :I have 1 users")
+          + feed(":srv 265 Test 1 1 :Current local users: 1, Max: 1")
+          + feed(":srv 266 Test 1 1 :Current global users: 1, Max: 1"),
+          [])
     check("codes stripped in chat",
           feed(":a!u@h PRIVMSG #sona :\x02bold\x034 x"),
           ["a: bold x"])
@@ -1440,6 +1516,29 @@ def run_self_test():
     check("help first line", out2.lines[-len(COMMAND_HELP.splitlines())],
           "IRC commands")
 
+    out8 = _FakeOut()
+    dialer = Client("Test", "Tester", out8)
+    dialed = []
+    dialer.connect = lambda h, p, t: dialed.append((h, p, t)) or True
+    handle_user_line(dialer, "/server example.com:6667")
+    check("server takes host and port", dialed, [("example.com", 6667, True)])
+    handle_user_line(dialer, "/server example.com 6667 notls")
+    check("server takes split port", dialed[-1],
+          ("example.com", 6667, False))
+    handle_user_line(dialer, "/server example.com")
+    check("server default port", dialed[-1], ("example.com", 6697, True))
+    before = len(dialed)
+    handle_user_line(dialer, "/server example.com:abc")
+    check("server bad address stays put", len(dialed), before)
+    said = out8.lines[-1] if out8.lines else ""
+    check_start("server bad address says so", said,
+                "Give a valid server:")
+    before = len(dialed)
+    handle_user_line(dialer, "/server example.com 99999")
+    check("server bad port stays put", len(dialed), before)
+    check("server bad port says so", out8.lines[-1],
+          "The port is a number from 1 to 65535.")
+
     out4 = _FakeOut()
     speaker = Client("Test", "Tester", out4)
     speaker.current = "#sona"
@@ -1496,6 +1595,12 @@ def run_self_test():
     check("address ipv6", parse_address("[::1]:6697"), ("::1", 6697))
     check("address spaces", parse_address("not a host"), None)
     check("address empty", parse_address(""), None)
+    check("address bad port text", parse_address("example.com:abc"), None)
+    check("address port too big", parse_address("example.com:99999"), None)
+    check("address port zero", parse_address("example.com:0"), None)
+    check("address unicode port", parse_address("example.com:\u00b2"), None)
+    check("address bare ipv6", parse_address("::1"), ("::1", None))
+    check("address ipv6 port too big", parse_address("[::1]:99999"), None)
 
     options = parse_options(["--server", "example.com:6667",
                              "--nick", "Anna", "--channel", "#sona"])
@@ -1507,6 +1612,14 @@ def run_self_test():
           parse_options(["--server", "example.com"])["port"], 6697)
     check("options equals",
           parse_options(["--server=example.com"])["host"], "example.com")
+    check("options bare ipv6",
+          (parse_options(["--server", "::1"])["host"],
+           parse_options(["--server", "::1"])["port"]),
+          ("::1", 6697))
+    check("options bracket ipv6",
+          (parse_options(["--server", "[::1]:6667"])["host"],
+           parse_options(["--server", "[::1]:6667"])["port"]),
+          ("::1", 6667))
     check("options command",
           parse_options(["--command", "/join #sona"])["command"], "/join #sona")
     check_raises("options unknown", lambda: parse_options(["--bogus"]))
@@ -1516,6 +1629,10 @@ def run_self_test():
                  lambda: parse_options(["--channel", "#sona"]))
     check_raises("options empty value",
                  lambda: parse_options(["--server", "  "]))
+    check_raises("options bad address",
+                 lambda: parse_options(["--server", "example.com:abc"]))
+    check_raises("options port too big",
+                 lambda: parse_options(["--server", "example.com:99999"]))
 
     tmp = tempfile.TemporaryDirectory()
     servers_path = os.path.join(tmp.name, "servers.conf")
@@ -1540,6 +1657,16 @@ def run_self_test():
             handle.write("name = outside\n")
         check_raises("servers outside section",
                      lambda: load_servers(servers_path))
+        with open(servers_path, "w", encoding="utf-8") as handle:
+            handle.write("[server]\nname = Weird\naddress = x\n"
+                         "port = \u00b2\n")
+        try:
+            load_servers(servers_path)
+            check("servers unicode port", "no error", "ServerFileError")
+        except ServerFileError:
+            check("servers unicode port", "ServerFileError", "ServerFileError")
+        except ValueError:
+            check("servers unicode port", "ValueError", "ServerFileError")
 
         check("prefs missing", read_prefs(prefs_path), DEFAULT_PREFS)
         prefs = dict(DEFAULT_PREFS)
@@ -2313,8 +2440,8 @@ def run_gui():
                 else:
                     host, port = parsed
                     if port is None:
-                        port = found["port"]
-                        if not port.isdigit() or not 1 <= int(port) <= 65535:
+                        port = _checked_port(found["port"])
+                        if port is None:
                             problem, focus = ("The port is a number from 1 "
                                               "to 65535.", "port")
                     name = found["name"] or host
