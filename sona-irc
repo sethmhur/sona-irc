@@ -1287,6 +1287,114 @@ _USER_COMMANDS = {
 }
 
 
+_NICK_WORD = r"[A-Za-z0-9_\-\[\]\\^{}|`]+"
+_CHAT_RE = re.compile("(%s): (.*)$" % _NICK_WORD)
+_TO_RE = re.compile(r"(%s) to (\S+): (.*)$" % _NICK_WORD)
+_SAID_RE = re.compile(r"(\S+) (.*)$")
+_NICK_ONLY_RE = re.compile("(%s)$" % _NICK_WORD)
+
+# Local lines that only the speech reads: listings, hints and echoes.
+_QUIET_PREFIXES = ("Server: ", "Channels: ", "Current: ", "People ",
+                   "Nobody is in ", "Connecting to ", "Now ",
+                   "You are not ", "You are in ",
+                   "You have not ", "Give ", "Unknown ", "Disconnected ",
+                   "Log ", "Settings ", "Session ", "The ", "An ",
+                   "There ", "Line ", "Press ", "IRC ", "/")
+
+
+def _mentions(text, nick):
+    """True when the nick stands alone in the text, whatever the case."""
+    if not nick:
+        return False
+    low = nick.lower()
+    for token in text.lower().split():
+        if token.strip(".,:;!?()<>\"'") == low:
+            return True
+    return False
+
+
+def sound_for_line(text, nick):
+    """The sound for one log line: event names, or None to stay silent.
+
+    sona-sounds plays the first name it knows; other players take the
+    first one. Listings and local hints stay silent; the speech reads
+    them anyway.
+    """
+    if text.startswith(_QUIET_PREFIXES):
+        return None
+    if text.startswith("Private message from ") \
+            or (" privately: " in text and text.endswith("(an action)")):
+        return ["message-new-instant", "message", "bell"]
+    if " kicked " in text:
+        return ["dialog-warning"]
+    if text.startswith("You are now called ") \
+            or " is now called " in text:
+        return ["dialog-information", "message"]
+    if text.startswith("You: ") or text.startswith("To ") \
+            or (text.startswith("You ")
+                and not text.startswith(("You joined ", "You left "))):
+        return ["message-sent-instant", "message", "bell"]
+    if text.startswith("You joined "):
+        return ["message-contact-in", "service-login"]
+    if text.startswith("You left "):
+        return ["message-contact-out", "service-logout"]
+    if " invited you to " in text:
+        return ["message-highlight", "message-new-instant"]
+    if " tried to send you a file." in text:
+        return ["dialog-warning"]
+    if text.startswith(("Server notice: ", "Notice from ", "Answer from ",
+                        "Topic of ", "No topic is set for ", "Set by ",
+                        "Your mode is now ", "That name is taken, trying ")):
+        return ["dialog-information", "message"]
+    if text.startswith("Connected. You are "):
+        return ["network-connectivity-established", "service-login"]
+    if text.startswith("Connection error: "):
+        return ["message-connectivity-error", "dialog-error"]
+    if " is gone. Trying again" in text:
+        return ["network-connectivity-lost", "service-logout"]
+    if text.startswith("Server problem ("):
+        return ["dialog-error"]
+    match = _CHAT_RE.match(text)
+    if match:
+        return (["message-highlight", "message-new-instant",
+                 "message", "bell"]
+                if _mentions(match.group(2), nick)
+                else ["message-irc-event", "message", "bell"])
+    match = _TO_RE.match(text)
+    if match:
+        return (["message-highlight", "message-new-instant",
+                 "message", "bell"]
+                if _mentions(match.group(3), nick)
+                else ["message-irc-event", "message", "bell"])
+    match = _SAID_RE.match(text)
+    if match and _NICK_ONLY_RE.match(match.group(1)):
+        rest = match.group(2)
+        if rest == "joined.":
+            return ["message-contact-in", "service-login"]
+        if rest in ("left.", "quit.") or rest.startswith(("left: ",
+                                                          "quit: ")):
+            return ["message-contact-out", "service-logout"]
+        if rest.startswith("set mode ") \
+                or rest.startswith("set the topic to: "):
+            return ["dialog-information", "message"]
+        if rest.endswith("."):
+            # A channel action, such as "anna waves."
+            return (["message-highlight", "message-new-instant",
+                     "message", "bell"]
+                    if _mentions(rest, nick)
+                    else ["message-irc-event", "message", "bell"])
+    return None
+
+
+def sound_command(events):
+    """How to play the sound: an argv list, or None with no player."""
+    if shutil.which("sona-sounds"):
+        return ["sona-sounds", "play"] + list(events)
+    if shutil.which("canberra-gtk-play"):
+        return ["canberra-gtk-play", "-i", events[0]]
+    return None
+
+
 class _FakeOut:
     def __init__(self):
         self.lines = []
@@ -1539,6 +1647,122 @@ def run_self_test():
     check("server bad port says so", out8.lines[-1],
           "The port is a number from 1 to 65535.")
 
+    pm_sound = ["message-new-instant", "message", "bell"]
+    chat_sound = ["message-irc-event", "message", "bell"]
+    highlight_sound = ["message-highlight", "message-new-instant",
+                       "message", "bell"]
+    sent_sound = ["message-sent-instant", "message", "bell"]
+    in_sound = ["message-contact-in", "service-login"]
+    out_sound = ["message-contact-out", "service-logout"]
+    info_sound = ["dialog-information", "message"]
+    check("sound private message",
+          sound_for_line("Private message from ben: hi you", "Test"),
+          pm_sound)
+    check("sound private action",
+          sound_for_line("ben privately: waves (an action)", "Test"),
+          pm_sound)
+    check("sound channel chat",
+          sound_for_line("anna: hello there", "Test"), chat_sound)
+    check("sound channel highlight",
+          sound_for_line("anna: hello Test, you there", "Test"),
+          highlight_sound)
+    check("sound no false highlight",
+          sound_for_line("anna: hello tester", "Test"), chat_sound)
+    check("sound odd target chat",
+          sound_for_line("anna to #other: hi", "Test"), chat_sound)
+    check("sound channel action",
+          sound_for_line("anna waves.", "Test"), chat_sound)
+    check("sound own chat", sound_for_line("You: hello", "Test"), sent_sound)
+    check("sound own pm", sound_for_line("To ben: hi", "Test"), sent_sound)
+    check("sound own action", sound_for_line("You waves.", "Test"),
+          sent_sound)
+    check("sound join", sound_for_line("ben joined.", "Test"), in_sound)
+    check("sound own join", sound_for_line("You joined #sona.", "Test"),
+          in_sound)
+    check("sound part", sound_for_line("ben left: bye", "Test"), out_sound)
+    check("sound own part", sound_for_line("You left #sona.", "Test"),
+          out_sound)
+    check("sound quit", sound_for_line("ben quit: gone", "Test"), out_sound)
+    check("sound rename",
+          sound_for_line("ben is now called robert.", "Test"), info_sound)
+    check("sound kick",
+          sound_for_line("anna kicked ben: spam", "Test"),
+          ["dialog-warning"])
+    check("sound own kick",
+          sound_for_line("You were kicked from #sona by anna: spam", "Test"),
+          ["dialog-warning"])
+    check("sound mode", sound_for_line("anna set mode +o ben.", "Test"),
+          info_sound)
+    check("sound topic",
+          sound_for_line("anna set the topic to: new day", "Test"),
+          info_sound)
+    check("sound invite",
+          sound_for_line("anna invited you to #sona. "
+                         "Type /join #sona to go there.", "Test"),
+          ["message-highlight", "message-new-instant"])
+    check("sound file refused",
+          sound_for_line("anna tried to send you a file. "
+                         "sona-irc cannot take files.", "Test"),
+          ["dialog-warning"])
+    check("sound notice",
+          sound_for_line("Notice from anna: hi", "Test"), info_sound)
+    check("sound connected",
+          sound_for_line("Connected. You are Test.", "Test"),
+          ["network-connectivity-established", "service-login"])
+    check("sound dropped",
+          sound_for_line("Connection to x is gone. Trying again... "
+                         "Disconnect stops trying.", "Test"),
+          ["network-connectivity-lost", "service-logout"])
+    check("sound nick retry",
+          sound_for_line("That name is taken, trying Test1.", "Test"),
+          info_sound)
+    check("sound server problem",
+          sound_for_line("Server problem (433): x "
+                         "Type /nick NEWNAME to try another.", "Test"),
+          ["dialog-error"])
+    check("sound connection error",
+          sound_for_line("Connection error: boom", "Test"),
+          ["message-connectivity-error", "dialog-error"])
+    quiet_lines = ["Server: - hello", "People in #sona: anna, ben.",
+                   "Nobody is in #sona.",
+                   "Connecting to x on port 6667...", "Channels: #a.",
+                   "Current: nowhere.", "Now talking in #sona.",
+                   "You are not talking anywhere yet. "
+                   "Join a channel first.",
+                   "Give a channel: /join #room.",
+                   "Unknown command: /bogus. Type /help for the list.",
+                   "Disconnected from x.", "Log cleared.",
+                   "IRC commands"]
+    check("sound listings stay quiet",
+          [line for line in quiet_lines
+           if sound_for_line(line, "Test") is not None], [])
+
+    bindir = tempfile.mkdtemp(prefix="sirc-snd-")
+    old_path = os.environ.get("PATH", "")
+    try:
+        with open(os.path.join(bindir, "sona-sounds"), "w",
+                  encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\nexit 0\n")
+        os.chmod(os.path.join(bindir, "sona-sounds"), 0o755)
+        with open(os.path.join(bindir, "canberra-gtk-play"), "w",
+                  encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\nexit 0\n")
+        os.chmod(os.path.join(bindir, "canberra-gtk-play"), 0o755)
+        os.environ["PATH"] = bindir
+        check("sound picks sona-sounds",
+              sound_command(["message-new-instant", "message"]),
+              ["sona-sounds", "play", "message-new-instant", "message"])
+        os.unlink(os.path.join(bindir, "sona-sounds"))
+        check("sound falls back to canberra",
+              sound_command(["message-new-instant", "message"]),
+              ["canberra-gtk-play", "-i", "message-new-instant"])
+        os.unlink(os.path.join(bindir, "canberra-gtk-play"))
+        check("sound none without player",
+              sound_command(["message-new-instant"]), None)
+    finally:
+        os.environ["PATH"] = old_path
+        shutil.rmtree(bindir, ignore_errors=True)
+
     out4 = _FakeOut()
     speaker = Client("Test", "Tester", out4)
     speaker.current = "#sona"
@@ -1764,10 +1988,6 @@ def run_gui():
     gi.require_version("Atk", "1.0")
     from gi.repository import Atk
 
-    SOUNDS = [
-        ["sona-sounds", "play", "message-new-instant", "message", "bell"],
-        ["canberra-gtk-play", "-i", "message-new-instant"],
-    ]
     ROLE_WORDS = {"~": "owner", "&": "protected", "@": "operator",
                   "%": "half-operator", "+": "voice"}
 
@@ -2133,20 +2353,20 @@ def run_gui():
             except OSError:
                 pass
 
-        def play_sound(self):
+        def play_sound(self, events):
             if not self.prefs.get("sounds", True):
                 return
-            for command in SOUNDS:
-                if shutil.which(command[0]):
-                    start(command)
-                    return
+            command = sound_command(events)
+            if command is not None:
+                start(command)
 
         def show_line(self, text):
             """One line from the client, on the main thread."""
             self.log_add(text)
             self.update_status()
-            if text.startswith("Private message from "):
-                self.play_sound()
+            events = sound_for_line(text, self.client.nick)
+            if events is not None:
+                self.play_sound(events)
 
         def _membership(self):
             """The channels or people changed; redraw the list."""
@@ -2698,7 +2918,7 @@ def run_gui():
             quit_message = add(2, "_Quit message:", self.prefs["quit_message"])
             speak = check(3, "_Speak new lines in the log",
                           self.prefs["speak"])
-            sounds = check(4, "Play a _sound for private messages",
+            sounds = check(4, "Play _sounds for chat events",
                            self.prefs["sounds"])
             logs = check(5, "Save _session logs", self.prefs["session_logs"])
             auto = check(6, "Connect _automatically to the last server",
