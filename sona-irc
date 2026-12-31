@@ -766,7 +766,8 @@ class Client:
             self._on_ctcp(sender, target, ctcp)
             return
         if self._is_me(target):
-            self.current = sender
+            if self.current is None:
+                self.current = sender
             self.out.say("Private message from %s: %s" % (sender, text))
         elif is_channel_name(target):
             self.out.say("%s: %s" % (sender, text))
@@ -1341,6 +1342,10 @@ def run_self_test():
           feed(":ben!u@h PRIVMSG Test :hi you"),
           ["Private message from ben: hi you"])
     check("pm sets current", client.current, "ben")
+    client.current = "#sona"
+    feed(":cara!u@h PRIVMSG Test :are you there")
+    check("pm keeps the channel", client.current, "#sona")
+    client.current = "ben"
     check("action in channel",
           feed(":anna!u@h PRIVMSG #sona :\x01ACTION waves\x01"),
           ["anna waves."])
