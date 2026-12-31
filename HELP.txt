@@ -1,74 +1,54 @@
 sona-irc help
 
-sona-irc is a small chat client for Sona Linux.
-It talks to IRC servers, where people chat in channels.
-Everything is plain text, so your screen reader can read it.
-
-Starting
-
-Type this, with your own name, server and channel:
-  sona-irc YOURNAME chat.example.com "#room"
-The quotes around the channel keep the # safe.
-If you leave out the server, sona-irc starts empty.
-Then type /server to connect.
-
-Talking
-
-Type a line and press Enter to say it in the current place.
-The current place is the channel you joined last.
-Incoming chat looks like this:
-  Anna: hello there
-  Ben joined.
-  Anna is now called Alice.
-
-Commands
-
-All commands start with a slash.
-/help
-  Show this help.
-/server HOST [PORT] [tls or notls]
-  Connect to a server. Uses safe TLS on port 6697 unless you say notls.
-  Example: /server chat.example.com
-/join #room
-  Join a channel. You may leave out the #.
-  Example: /join sona
-/part [#room]
-  Leave a channel. Without a name it leaves the current one.
-/use NAME
-  Talk in another place without leaving anywhere.
-  NAME can be a channel you joined or a person.
-  Example: /use #sona
-/msg NAME words...
-  Send a private message. Example: /msg Anna hello
-/me does something
-  Act it out. Example: /me waves
-/nick NEWNAME
-  Change your name. Example: /nick Alice2
-/names [#room]
-  List who is in a channel.
-/topic [#room] [new topic]
-  Show or set the topic of a channel.
-/whois NAME
-  Ask the server about someone.
-/channels
-  List the channels you are in and the current place.
-/quit
-  Leave chat and close sona-irc.
-
-Tips
-
-Two slashes start a normal line with one slash: //help says /help.
-Messages arrive while you type. What you typed stays there.
-To keep a copy of your chat, start with --log FILE.
-  Example: sona-irc Anna chat.example.com "#sona" --log sona-chat.txt
+sona-irc is IRC chat in a window made for screen readers.
+There is no voice here, only text.
 
 The window
 
-sona-irc-gui opens a window instead of the console.
-Chat shows in the chat box, and new chat is spoken aloud.
-Type in the message box and press Enter to send.
-Slash commands work there too.
-Buttons: Connect, Join channel, People, Help, Send.
-Control+Q leaves.
-Tick "Speak new chat" off to read quietly instead.
-When do-not-disturb is on, nothing is said and no sound plays.
+Tab moves from view to view, Shift+Tab moves back.
+Servers: the servers you saved. Enter connects or disconnects.
+Channels and people: your channels, and the people in the channel
+  you are talking in. Enter on a channel talks there. Enter on a
+  person writes private messages to them.
+Log: everything that happens. New lines are also spoken.
+Message box: write to your channel, or to one person. Enter sends.
+  A line starting with / is a command, such as /join #sona.
+
+Keys
+
+F1 shows the keyboard help. F10 opens the menus; every action is
+in them.
+Control+L clears the log. Control+I says where you are.
+Control+Comma opens settings. Control+Q quits.
+In the Servers list: Insert adds a server, F2 changes it,
+  Delete removes it.
+Escape in the message box writes to the channel again.
+
+Commands
+
+All commands start with a slash. Two slashes start a normal line
+with one slash: //help says /help.
+/help shows the commands.
+/server HOST [PORT] [tls or notls] connects. Safe TLS on port
+  6697 unless you say notls.
+/join #room joins a channel. You may leave out the #.
+/part [#room] leaves a channel.
+/use NAME talks in another place: a channel you joined or a person.
+/msg NAME words sends a private message.
+/me does something acts it out.
+/nick NEWNAME changes your name.
+/names [#room] lists who is in a channel.
+/topic [#room] [new topic] shows or sets the topic.
+/whois NAME asks the server about someone.
+/channels lists your channels and the current place.
+/quit leaves chat and closes sona-irc.
+
+Files
+
+Servers are saved in ~/.config/sona-irc/servers.conf, settings in
+~/.config/sona-irc/prefs.json. Session logs, when switched on, go
+to ~/sona-irc-logs/.
+
+If the line drops, sona-irc tries again on its own and rejoins
+your channels. Disconnect stops it. File sending (DCC) is refused
+with a plain message: it is not built in.
