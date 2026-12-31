@@ -437,6 +437,7 @@ class Client:
         self.auto_retry = False
         self.connect_generation = 0
         self.last_recv = time.monotonic()
+        self._nick_tries = 0
 
     @staticmethod
     def bare_nick(token):
@@ -550,6 +551,7 @@ class Client:
     def _connect_once(self, host, port, use_tls, generation):
         """One try at the server. True when the line is open."""
         self.registered = False
+        self._nick_tries = 0
         self.channels = []
         self.current = None
         self.names_parts = {}
@@ -966,8 +968,8 @@ class Client:
                 else:
                     self.out.say("Nobody is in %s." % channel)
                 self._changed()
-        elif command == "433":
-            self._on_nick_taken(params)
+        elif command in ("432", "433"):
+            self._on_nick_taken(command, params)
         elif command in ("372", "375", "376"):
             if params:
                 self.out.say("Server: %s" % params[-1])
@@ -984,13 +986,16 @@ class Client:
             else:
                 self.out.say("Server: %s" % text)
 
-    def _on_nick_taken(self, params):
+    def _on_nick_taken(self, command, params):
         text = params[-1] if params else "Nickname is already in use"
-        if self.registered or not self.connected():
-            self.out.say("Server problem (433): %s "
-                         "Type /nick NEWNAME to try another." % text)
+        if self.registered or not self.connected() or self._nick_tries >= 9:
+            self.out.say("Server problem (%s): %s "
+                         "Type /nick NEWNAME to try another."
+                         % (command, text))
             return
-        self.nick = self.nick + "_"
+        self._nick_tries += 1
+        # Nine characters fit everywhere; longer names are refused.
+        self.nick = (self.nick[:8] + str(self._nick_tries))[:9]
         self.out.say("That name is taken, trying %s." % self.nick)
         self.send_raw("NICK %s" % self.nick)
 
@@ -1372,6 +1377,23 @@ def run_self_test():
           feed(":srv 001 Test :Welcome"), ["Connected. You are Test."])
     check_start("nick taken offline",
                 feed(":srv 433 * Test :Nickname is already in use")[0],
+                "Server problem (433): Nickname is already in use")
+
+    out6 = _FakeOut()
+    racing = Client("sonaprobe", "Tester", out6)
+    racing.sock = _FakeSock()
+    racing.handle_line(":srv 433 * sonaprobe :Nickname is already in use")
+    check("nick collision retries short", racing.nick, "sonaprob1")
+    check("nick collision says so", out6.lines[-1],
+          "That name is taken, trying sonaprob1.")
+    racing.handle_line(":srv 432 * sonaprob1 :Nickname too long")
+    check("bad nick retries too", racing.nick, "sonaprob2")
+    for _ in range(7):
+        racing.handle_line(":srv 433 * sonaprob2 :Nickname is already in use")
+    check("nick retries capped at nine", racing.nick, "sonaprob9")
+    racing.handle_line(":srv 433 * sonaprob9 :Nickname is already in use")
+    check("nick retries give up", racing.nick, "sonaprob9")
+    check_start("nick retries say to pick one", out6.lines[-1],
                 "Server problem (433): Nickname is already in use")
     check("server notice",
           feed(":srv NOTICE * :hello"), ["Server notice: hello"])
