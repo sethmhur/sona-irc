@@ -278,9 +278,10 @@ def load_servers(path=None):
             elif key in ("address", "host"):
                 current["address"] = value
             elif key == "port":
-                if not value.isdigit() or not 1 <= int(value) <= 65535:
+                port = _checked_port(value)
+                if port is None:
                     raise ServerFileError("line %d: invalid port" % number)
-                current["port"] = int(value)
+                current["port"] = port
             elif key == "password":
                 current["password"] = value
             elif key == "channels":
@@ -1639,6 +1640,16 @@ def run_self_test():
             handle.write("name = outside\n")
         check_raises("servers outside section",
                      lambda: load_servers(servers_path))
+        with open(servers_path, "w", encoding="utf-8") as handle:
+            handle.write("[server]\nname = Weird\naddress = x\n"
+                         "port = \u00b2\n")
+        try:
+            load_servers(servers_path)
+            check("servers unicode port", "no error", "ServerFileError")
+        except ServerFileError:
+            check("servers unicode port", "ServerFileError", "ServerFileError")
+        except ValueError:
+            check("servers unicode port", "ValueError", "ServerFileError")
 
         check("prefs missing", read_prefs(prefs_path), DEFAULT_PREFS)
         prefs = dict(DEFAULT_PREFS)
@@ -2412,8 +2423,8 @@ def run_gui():
                 else:
                     host, port = parsed
                     if port is None:
-                        port = found["port"]
-                        if not port.isdigit() or not 1 <= int(port) <= 65535:
+                        port = _checked_port(found["port"])
+                        if port is None:
                             problem, focus = ("The port is a number from 1 "
                                               "to 65535.", "port")
                     name = found["name"] or host
