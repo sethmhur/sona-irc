@@ -23,6 +23,9 @@ Control+Comma opens settings. Control+Q quits.
 In the Servers list: Insert adds a server, F2 changes it,
   Delete removes it.
 Escape in the message box writes to the channel again.
+Control+Space in the message box finishes the name before the
+cursor, from the people in your channel. Press it again for the
+next match.
 
 Commands
 

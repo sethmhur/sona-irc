@@ -92,7 +92,9 @@ In the Channels and people list:
 
 Message box:
   Enter sends. A line that starts with a slash is an IRC command, for
-  example /join #sona. IRC Commands in the Help menu lists them."""
+  example /join #sona. IRC Commands in the Help menu lists them.
+  Control+Space finishes the name before the cursor, from the people
+  in your channel. Press it again for the next match."""
 
 COMMAND_HELP = """IRC commands
 
@@ -461,6 +463,35 @@ class Client:
     def bare_nick(token):
         """A name from the list without its @, % or + in front."""
         return token.lstrip(NICK_PREFIX) or token
+
+    def completion_nicks(self):
+        """Nicks Control+Space can finish: people here, without you."""
+        found = []
+        seen = set()
+
+        def add(token):
+            bare = self.bare_nick(token)
+            low = bare.lower()
+            if low != self.nick.lower() and low not in seen:
+                seen.add(low)
+                found.append(bare)
+
+        def gather(channel):
+            entry = self.roster.get(channel.lower())
+            if entry is None:
+                return False
+            for token in entry["nicks"]:
+                add(token)
+            return True
+
+        if self.current is not None and is_channel_name(self.current):
+            if gather(self.current):
+                return found
+        for channel in self.channels:
+            gather(channel)
+        if self.current is not None and not is_channel_name(self.current):
+            add(self.current)
+        return found
 
     def _changed(self):
         """The channels or people changed; the window redraws its list."""
@@ -1023,6 +1054,62 @@ class Client:
         self.send_raw("NICK %s" % self.nick)
 
 
+_NICK_CHAR_RE = re.compile(r"[A-Za-z0-9_\-\[\]\\^{}|`]+$")
+
+
+def word_before(text, pos):
+    """The nick letters just before pos: (start, fragment)."""
+    match = _NICK_CHAR_RE.search(text[:pos])
+    if match is None:
+        return pos, ""
+    return match.start(), match.group(0)
+
+
+def nick_matches(fragment, nicks):
+    """Nicks starting with the fragment, whatever the case, A to Z."""
+    low = fragment.lower()
+    return sorted([nick for nick in nicks
+                   if nick.lower().startswith(low)], key=str.lower)
+
+
+def complete_nick(text, pos, nicks, state=None):
+    """Finish the nick before pos. Returns (text, pos, spoken, state).
+
+    The first word gains ": " after the nick, so "an" becomes
+    "anna: ". Later words gain just the nick. Call again with the
+    returned state to step through the matches; any typing or cursor
+    move starts over.
+    """
+    if state is not None and (text, pos) == (state["text"], state["pos"]):
+        index = (state["index"] + 1) % len(state["matches"])
+        insert = state["matches"][index] + state["suffix"]
+        new_text = text[:state["start"]] + insert + text[pos:]
+        new_pos = state["start"] + len(insert)
+        state = dict(state, text=new_text, pos=new_pos, index=index)
+        return (new_text, new_pos,
+                "%s, %d of %d." % (state["matches"][index], index + 1,
+                                    len(state["matches"])),
+                state)
+    start, fragment = word_before(text, pos)
+    if not fragment:
+        return text, pos, "Type part of a name first.", None
+    matches = nick_matches(fragment, nicks)
+    if not matches:
+        return text, pos, "No match for %s." % fragment, None
+    suffix = ": " if not text[:start].strip() else ""
+    insert = matches[0] + suffix
+    new_text = text[:start] + insert + text[pos:]
+    new_pos = start + len(insert)
+    if len(matches) == 1:
+        spoken = matches[0]
+    else:
+        spoken = ("%s, 1 of %d. Press again for the next."
+                  % (matches[0], len(matches)))
+    state = {"text": new_text, "pos": new_pos, "start": start,
+             "matches": matches, "index": 0, "suffix": suffix}
+    return new_text, new_pos, spoken, state
+
+
 _ERROR_HINTS = {
     "471": "The channel is full.",
     "473": "You need an invite.",
@@ -1462,6 +1549,37 @@ def run_self_test():
     check("fix channel kept", _fix_channel("#sona"), "#sona")
     check("bare nick", Client.bare_nick("@anna"), "anna")
     check("bare nick plain", Client.bare_nick("ben"), "ben")
+    check("nick matches",
+          nick_matches("an", ["zoe", "Anna", "andy", "bob"]),
+          ["andy", "Anna"])
+    check("nick matches case", nick_matches("AN", ["anna"]), ["anna"])
+    check("nick matches none", nick_matches("zz", ["anna"]), [])
+    check("word before", word_before("hi anna", 7), (3, "anna"))
+    check("word before start", word_before("anna", 2), (0, "an"))
+    check("word before space", word_before("hi ", 3), (3, ""))
+    text, pos, said, state = complete_nick("an", 2, ["anna", "andy"])
+    check("complete first word", (text, pos), ("andy: ", 6))
+    check("complete first word says on", said,
+          "andy, 1 of 2. Press again for the next.")
+    text2, pos2, said2, state2 = complete_nick(text, pos, ["anna", "andy"],
+                                               state)
+    check("complete cycles", (text2, pos2), ("anna: ", 6))
+    check("complete cycle says on", said2, "anna, 2 of 2.")
+    text3, pos3, _, _ = complete_nick(text2, pos2, ["anna", "andy"],
+                                       state2)
+    check("complete wraps", (text3, pos3), ("andy: ", 6))
+    check("complete mid line", complete_nick("hi an", 5, ["anna"])[:2],
+          ("hi anna", 7))
+    check("complete single says nick",
+          complete_nick("hi an", 5, ["anna"])[2], "anna")
+    check("complete empty", complete_nick("", 0, ["anna"])[2],
+          "Type part of a name first.")
+    check("complete no match", complete_nick("zz", 2, ["anna"])[2],
+          "No match for zz.")
+    stale = {"text": "other", "pos": 5, "start": 0,
+             "matches": ["zoe"], "index": 0, "suffix": ""}
+    check("complete stale state starts over",
+          complete_nick("an", 2, ["anna"], stale)[:2], ("anna: ", 6))
 
     out = _FakeOut()
     client = Client("Test", "Tester", out)
@@ -1812,6 +1930,17 @@ def run_self_test():
     feed3(":srv 331 Test #talks :No topic.")
     check("topic cleared", "#talks" in tracked.topics, False)
 
+    out9 = _FakeOut()
+    completer = Client("Test", "Tester", out9)
+    completer.handle_line(":Test!u@h JOIN #sona")
+    completer.handle_line(":srv 353 Test = #sona :Test @anna +ben")
+    completer.handle_line(":srv 366 Test #sona :End.")
+    check("completion nicks", completer.completion_nicks(),
+          ["anna", "ben"])
+    completer.current = "cara"
+    check("completion keeps private target", completer.completion_nicks(),
+          ["anna", "ben", "cara"])
+
     check("address plain", parse_address("example.com"),
           ("example.com", None))
     check("address port", parse_address("example.com:6697"),
@@ -2042,6 +2171,7 @@ def run_gui():
             self.start_channel = ""
             self.session_log = None
             self.quitting = False
+            self._complete = None
             self._display_accel = Gtk.AccelGroup()
             nick = self.prefs["nick"] or default_nick()
             self.client = Client(nick, self.prefs["realname"] or "Sona user",
@@ -2446,10 +2576,33 @@ def run_gui():
             self.run_line(text)
 
         def on_entry_key(self, widget, event):
-            if Gdk.keyval_name(event.keyval) == "Escape":
+            key = Gdk.keyval_name(event.keyval)
+            if key == "Escape":
                 self.write_to_channel()
                 return True
+            if (key == "space"
+                    and event.state & Gdk.ModifierType.CONTROL_MASK
+                    and not event.state & Gdk.ModifierType.MOD1_MASK):
+                self.complete_entry_nick()
+                return True
             return False
+
+        def complete_entry_nick(self):
+            """Control+Space: finish the name before the cursor."""
+            nicks = self.client.completion_nicks()
+            if not nicks:
+                self.speak("No names to finish. Join a channel first.")
+                self._complete = None
+                return
+            text = self.entry.get_text()
+            pos = self.entry.get_position()
+            new_text, new_pos, spoken, state = complete_nick(
+                text, pos, nicks, self._complete)
+            self._complete = state
+            if new_text != text:
+                self.entry.set_text(new_text)
+                self.entry.set_position(new_pos)
+            self.speak(spoken)
 
         def run_line(self, text):
             worker = threading.Thread(target=self._run_line, args=(text,),
